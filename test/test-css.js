@@ -12,7 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const SRC = path.join(__dirname, '..', 'src', '角色提词器.js');
+const SRC = path.join(__dirname, '..', 'src', '企鹅提词板.js');
 const source = fs.readFileSync(SRC, 'utf8');
 
 const cssStart = source.indexOf('const CSS_TEXT = `');

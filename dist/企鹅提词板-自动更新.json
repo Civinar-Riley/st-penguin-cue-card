@@ -1,0 +1,22 @@
+{
+  "type": "script",
+  "enabled": true,
+  "name": "企鹅提词板（自动更新）",
+  "id": "41d740bc-1ef8-4a7b-92a0-f98836adfcf3",
+  "content": "import 'https://testingcf.jsdelivr.net/gh/Civinar-Riley/st-penguin-cue-card/src/企鹅提词板.js'",
+  "info": "企鹅提词板（自动更新）\n\n这是一个加载器：脚本内容只有一行，每次打开酒馆时从 CDN 加载最新发布版的完整代码。\n以后更新不用重新导入，刷新酒馆即可（CDN 有缓存，新版本发布后可能要等一会儿才生效）。\n\n加载地址：https://testingcf.jsdelivr.net/gh/Civinar-Riley/st-penguin-cue-card/src/企鹅提词板.js\n\n需要联网。想让版本固定不变，请改用固定版的导入文件（企鹅提词板-v版本号.json）。\n两个版本别同时启用。功能说明与固定版相同。",
+  "button": {
+    "enabled": true,
+    "buttons": [
+      {
+        "name": "企鹅提词板",
+        "visible": true
+      }
+    ]
+  },
+  "data": {},
+  "export_with": {
+    "data": true,
+    "button": true
+  }
+}

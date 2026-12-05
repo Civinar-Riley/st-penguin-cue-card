@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Civinar-Riley
 
 /**
- * 角色提词器 v1.0.0
+ * 企鹅提词板
  *
  * 酒馆助手（JS-Slash-Runner）脚本。
  * 悬浮面板管理「标题 / 描述 / 注入内容」条目，点击条目把注入内容送进酒馆输入框，
@@ -12,7 +12,7 @@
  *   - 通用池 → 全局变量，随用户存档
  *   设置单独存全局变量（全局偏好，不分池）
  *
- * 入口：酒馆助手脚本按钮「角色提词器」+ 可拖动悬浮球（可在设置里关闭）
+ * 入口：酒馆助手脚本按钮「企鹅提词板」+ 可拖动悬浮球（可在设置里关闭）
  *
  * 版本要求：SillyTavern 1.18+ / 酒馆助手 4.x+
  */
@@ -21,11 +21,11 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.3.1';
-  const BUTTON_NAME = '角色提词器';
-  const STORE_KEY = '角色提词器';
-  // v1.0.0 时叫「角色名注入」，改名的同时把老数据搬过来（读到这里时会自动迁移）
-  const LEGACY_STORE_KEY = '角色名注入';
+  const SCRIPT_VERSION = '1.3.2';
+  const BUTTON_NAME = '企鹅提词板';
+  const STORE_KEY = '企鹅提词板';
+  // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
+  const LEGACY_STORE_KEYS = ['角色提词器', '角色名注入'];
   // v1.0.0 用的元素 id 前缀是 rni-，卸载时一并清掉，避免新旧版本同时启用留下残骸
   const LEGACY_ID_PREFIX = 'rni-';
   const CURSOR_MARK = '|';
@@ -40,7 +40,7 @@
   const INSTANCE_KEY = '__RPT_ACTIVE_TOKEN__';
 
   const TOKEN = `t${Date.now()}${Math.random().toString(36).slice(2, 9)}`;
-  const TAG = '[角色提词器]';
+  const TAG = '[企鹅提词板]';
 
   /* ==================== 环境 ==================== */
 
@@ -832,8 +832,8 @@
 
   // 读取异常标记：一旦读取出过问题，就禁止写盘，避免把真实数据覆盖成空
   let dataReadFailed = false;
-  // 哪些池这次是从旧键（v1.0.0 的「角色名注入」）读出来的，保存成功后要清掉旧键
-  const legacyKeyUsed = { global: false, card: false };
+  // 每个池这次是从哪个旧键（见 LEGACY_STORE_KEYS）读出来的，保存成功后要清掉那个旧键
+  const legacyKeyUsed = { global: '', card: '' };
 
   /**
    * 读取某个池。返回 null 表示该池当前不可用（没有打开角色卡）。
@@ -861,12 +861,15 @@
       }
       let raw = rawValue;
       if (!raw) {
-        // 兼容 v1.0.0 的旧键，读到就沿用，等保存成功后清掉
-        const legacy = table[LEGACY_STORE_KEY];
-        if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
-          raw = legacy;
-          legacyKeyUsed[pool] = true;
-          log(`检测到旧版数据（键名「${LEGACY_STORE_KEY}」），已自动接管`);
+        // 兼容旧版键名，读到就沿用，等保存成功后清掉
+        for (const key of LEGACY_STORE_KEYS) {
+          const legacy = table[key];
+          if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
+            raw = legacy;
+            legacyKeyUsed[pool] = key;
+            log(`检测到旧版数据（键名「${key}」），已自动接管`);
+            break;
+          }
         }
       }
       if (!raw || typeof raw !== 'object') return emptyStore();
@@ -924,11 +927,12 @@
     try {
       await callApi(fn, { [STORE_KEY]: payload }, poolOption(pool));
       // 新键写成功后再清旧键，顺序不能反——万一清完写失败，数据就没了
-      if (legacyKeyUsed[pool]) {
-        legacyKeyUsed[pool] = false;
+      const legacyKey = legacyKeyUsed[pool];
+      if (legacyKey) {
+        legacyKeyUsed[pool] = '';
         try {
           const del = G('deleteVariable');
-          if (del) await callApi(del, LEGACY_STORE_KEY, poolOption(pool));
+          if (del) await callApi(del, legacyKey, poolOption(pool));
           log('已清理旧版数据键');
         } catch (e) { /* 清不掉也无妨，下次读取仍会优先用新键 */ }
       }
@@ -1600,7 +1604,7 @@
     const panel = el('div', { id: PANEL_ID, class: 'rpt-hidden' });
 
     const head = el('div', { class: 'rpt-head' }, [
-      el('span', { class: 'rpt-brand', text: '🐧 角色提词器' }),
+      el('span', { class: 'rpt-brand', text: '🐧 企鹅提词板' }),
       el('div', { class: 'rpt-tabs' }, [
         el('button', { class: 'rpt-tab', dataset: { pool: 'card' }, type: 'button' }),
         el('button', { class: 'rpt-tab', dataset: { pool: 'global' }, type: 'button' }),
@@ -1855,7 +1859,7 @@
   /** 把日志拼成可粘贴的纯文本 */
   function logsToText() {
     const header = [
-      `角色提词器 v${SCRIPT_VERSION}`,
+      `企鹅提词板 v${SCRIPT_VERSION}`,
       `导出时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
       `环境：SillyTavern ${safeVersion('getTavernVersion')} / 酒馆助手 ${safeVersion('getTavernHelperVersion')}`,
       `条目：本卡 ${cardStore ? cardStore.entries.length : '不可用'} 条，通用 ${globalStore ? globalStore.entries.length : '?'} 条`,
@@ -1923,7 +1927,7 @@
 
   function openPanel() {
     if (host[INSTANCE_KEY] !== TOKEN) {
-      toast('检测到另一个角色提词器实例在运行，请到脚本库只保留一个', 'error');
+      toast('检测到另一个企鹅提词板实例在运行，请到脚本库只保留一个', 'error');
       return;
     }
     // 同一次点击里刚被"点击外部"关掉时不立刻重开，让入口表现为开关切换
@@ -2046,7 +2050,7 @@
 
     const ball = el('div', {
       id: BALL_ID,
-      title: '角色提词器（点击打开，右键隐藏）',
+      title: '企鹅提词板（点击打开，右键隐藏）',
       text: '🐧',
     });
     ball.style.left = clamp(pos.x, 8, Math.max(8, host.innerWidth - size - 8)) + 'px';
@@ -3134,7 +3138,7 @@
       ]),
 
       el('div', { class: 'rpt-hint' }, [
-        `角色提词器 v${SCRIPT_VERSION}`,
+        `企鹅提词板 v${SCRIPT_VERSION}`,
         el('br'),
         '要求 SillyTavern 1.18+ / 酒馆助手 4.x+',
       ]),
@@ -3313,7 +3317,7 @@
             const which = target.value;
             if (which === 'card' && !hasCard) { toast('没有打开角色卡', 'warning'); return false; }
             const payload = {
-              __角色提词器__: true,
+              __企鹅提词板__: true,
               version: 1,
               exportedAt: new Date().toISOString(),
             };
@@ -3353,7 +3357,7 @@
       const url = URL.createObjectURL(blob);
       const a = doc.createElement('a');
       a.href = url;
-      a.download = `角色提词器-${suffix}-${stamp}.json`;
+      a.download = `企鹅提词板-${suffix}-${stamp}.json`;
       doc.body.appendChild(a);
       a.click();
       a.remove();
@@ -3638,7 +3642,7 @@
 
     const entry = el('div', {
       id: ENTRY_ID,
-      title: '角色提词器',
+      title: '企鹅提词板',
       text: '🐧',
     });
     entry.style.cssText = 'cursor:pointer;display:flex;align-items:center;justify-content:center;width:28px;height:28px;font-size:16px;';
@@ -3741,7 +3745,7 @@
       if (old) old.remove();
       const btn = el('div', {
         id: `${ENTRY_ID}-fatal`,
-        title: `角色提词器启动失败：${msg}\n（点一下复制错误信息）`,
+        title: `企鹅提词板启动失败：${msg}\n（点一下复制错误信息）`,
         text: '❗',
       });
       btn.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:999990;width:36px;height:36px;'
@@ -3771,7 +3775,7 @@
     }
 
     if (problems.length) {
-      const msg = `角色提词器无法启动：${problems.join('；')}`;
+      const msg = `企鹅提词板无法启动：${problems.join('；')}`;
       logError(msg);
       toast(msg, 'error');
       return false;
@@ -3855,7 +3859,7 @@
         try { init(); } catch (e) {
           logError('启动失败', e);
           const msg = e && e.message ? e.message : String(e);
-          toast('角色提词器启动失败：' + msg, 'error');
+          toast('企鹅提词板启动失败：' + msg, 'error');
           showFatalError(msg);
         }
       });

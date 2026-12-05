@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const SRC = path.join(__dirname, '..', 'src', '角色提词器.js');
+const SRC = path.join(__dirname, '..', 'src', '企鹅提词板.js');
 const source = fs.readFileSync(SRC, 'utf8');
 
 let pass = 0;
@@ -317,14 +317,14 @@ return { sandbox, doc};
 async function main() {
 const { sandbox, doc} = makeSandbox();
 vm.createContext(sandbox);
-vm.runInContext(source, sandbox, { filename: '角色提词器.js'});
+vm.runInContext(source, sandbox, { filename: '企鹅提词板.js'});
 await flush();
 
-check('启动: 脚本按钮已注册', scriptButtons && scriptButtons[0] && scriptButtons[0].name, '角色提词器');
-check('启动: 按钮事件已绑定', typeof eventHandlers['btn:角色提词器'], 'function');
+check('启动: 脚本按钮已注册', scriptButtons && scriptButtons[0] && scriptButtons[0].name, '企鹅提词板');
+check('启动: 按钮事件已绑定', typeof eventHandlers['btn:企鹅提词板'], 'function');
 
 // 开面板
-eventHandlers['btn:角色提词器']();
+eventHandlers['btn:企鹅提词板']();
 await flush(10);
 const panel = doc.getElementById('rpt-panel');
 check('面板: 已打开',!!panel &&!panel.classList.contains('rpt-hidden'), true);
@@ -376,7 +376,7 @@ await flush();
 
 check('导入: 弹窗已关闭', doc.querySelector('.rpt-modal-mask'), null);
 const cardSave = saves.filter((s) => s.type === 'character').pop();
-const saved = cardSave.vars['角色提词器'];
+const saved = cardSave.vars['企鹅提词板'];
 check('导入: 落盘三条', saved.entries.map((e) => e.title), ['徐渭', '柳娘', '沈砚']);
 const xuwei = saved.entries.find((e) => e.title === '徐渭');
 check('导入: 世界书来源保持旧形态', xuwei.source.type, 'worldbook');
@@ -422,9 +422,9 @@ async function bootPanel(beforeRun) {
 const { sandbox, doc} = makeSandbox();
 if (beforeRun) beforeRun({ sandbox, doc});
 vm.createContext(sandbox);
-vm.runInContext(source, sandbox, { filename: '角色提词器.js'});
+vm.runInContext(source, sandbox, { filename: '企鹅提词板.js'});
 await flush();
-eventHandlers['btn:角色提词器']();
+eventHandlers['btn:企鹅提词板']();
 await flush(10);
 return { sandbox, doc, panel: doc.getElementById('rpt-panel')};
 }
@@ -469,7 +469,7 @@ check('世界书页签: 重绘后只勾了点过的那一条', items().filter((i
 
 fire(btnByText(mask, '导入所选'), 'click');
 await flush();
-const saved = saves.filter((s) => s.type === 'character').pop().vars['角色提词器'];
+const saved = saves.filter((s) => s.type === 'character').pop().vars['企鹅提词板'];
 check('世界书页签: 只导入一条', saved.entries.map((e) => [e.title, e.source.worldbook]), [['徐渭', '甲书']]);
 check('世界书页签: 弹窗已关闭', modalOf(doc), null);
 
@@ -481,8 +481,8 @@ TavernHelper.getCharWorldbookNames = origBinds;
 /* ---------- 弹窗文案：不能出现没渲染的 Markdown 粗体标记 ---------- */
 
 async function dialogTextScenario() {
-tables.global = { '角色提词器': { version: 1, entries: [{ id: 'g1', title: '旧条目', desc: '', content: '甲：“|”'}], importedWorldbookEntries: {}}};
-tables.character = { '角色提词器': { version: 1, entries: [{ id: 'c1', title: '本卡条目', desc: '', content: '乙：“|”'}], importedWorldbookEntries: {}}};
+tables.global = { '企鹅提词板': { version: 1, entries: [{ id: 'g1', title: '旧条目', desc: '', content: '甲：“|”'}], importedWorldbookEntries: {}}};
+tables.character = { '企鹅提词板': { version: 1, entries: [{ id: 'c1', title: '本卡条目', desc: '', content: '乙：“|”'}], importedWorldbookEntries: {}}};
 saves.length = 0;
 
 const { doc, panel} = await bootPanel();
@@ -510,7 +510,7 @@ check('文案: 第二次确认框强调全部删除', second.querySelectorAll('b
 
 fire(btnByText(second, '取消'), 'click');
 await flush();
-check('文案: 取消后条目原样保留', tables.global['角色提词器'].entries.map((e) => e.title), ['旧条目']);
+check('文案: 取消后条目原样保留', tables.global['企鹅提词板'].entries.map((e) => e.title), ['旧条目']);
 }
 
 /* ---------- 复制日志：失败不能报成功 ---------- */
@@ -539,7 +539,7 @@ fire(btnByText(modalOf(doc), '导入条目…'), 'click');
 
 // 导出文件里通用池和本卡池各有一条「徐渭」，选「全部导入通用池」时两条都要留下
 modalOf(doc).querySelector('.rpt-textarea').value = JSON.stringify({
-__角色提词器__: true, version: 1, cardName: '某张卡',
+__企鹅提词板__: true, version: 1, cardName: '某张卡',
 global: [{ id: 'a1', title: '徐渭', desc: '', content: '徐渭：“|”'}],
 card: [{ id: 'b1', title: '徐渭', desc: '', content: '徐渭（本卡）：“|”'}],
 });
@@ -554,9 +554,58 @@ check('导入JSON: 计划摘要写明两条都导入', confirmMask.textContent.i
 fire(btnByText(confirmMask, '确认导入'), 'click');
 await flush();
 check('导入JSON: 弹窗已关闭', modalOf(doc), null);
-const saved = saves.filter((s) => s.type === 'global').pop().vars['角色提词器'];
+const saved = saves.filter((s) => s.type === 'global').pop().vars['企鹅提词板'];
 check('导入JSON: 文件内重名的两条都保留', saved.entries.map((e) => e.title), ['徐渭', '徐渭 2']);
 check('导入JSON: 两条内容各自原样', saved.entries.map((e) => e.content), ['徐渭：“|”', '徐渭（本卡）：“|”']);
+}
+
+/* ---------- 改名前存的条目：旧键下的数据要自动接到新键下 ---------- */
+
+async function legacyKeyScenario() {
+resetData();
+// v1.3.1 及更早把条目存在「角色提词器」下，v1.0.0 存在「角色名注入」下。
+// 两个池各自记着自己是从哪个旧键读出来的，保存后也只清掉那一个；
+// 两个旧键都在时取较新的那个（更早的那个是上次没清掉的残留，不碰）
+tables.global = {
+'角色名注入': { version: 1, entries: [{ id: 'g0', title: '更早的通用条目', desc: '', content: '丙：“|”'}], importedWorldbookEntries: {}},
+'角色提词器': { version: 1, entries: [{ id: 'g1', title: '旧通用条目', desc: '', content: '甲：“|”'}], importedWorldbookEntries: {}, settings: { theme: 'dark' }},
+};
+tables.character = { '角色名注入': { version: 1, entries: [{ id: 'c1', title: '更早的本卡条目', desc: '', content: '乙：“|”'}], importedWorldbookEntries: {}}};
+const origDelete = TavernHelper.deleteVariable;
+const deleted = [];
+TavernHelper.deleteVariable = async (name, opt) => {
+const key = opt && opt.type === 'character'? 'character': 'global';
+deleted.push(`${key}:${name}`);
+delete tables[key][name];
+};
+
+try {
+const { doc, panel} = await bootPanel();
+const titlesOf = (root) => root.querySelectorAll('.rpt-item-title').map((t) => t.textContent);
+check('旧键: 本卡池的旧条目照常显示', titlesOf(panel), ['更早的本卡条目']);
+check('旧键: 没写盘之前不动旧键', deleted, []);
+
+// 本卡池：新建一条，触发保存
+fire(panel.querySelector('[data-act="add"]'), 'click');
+await flush();
+const editor = modalOf(doc);
+editor.querySelectorAll('.rpt-input')[0].value = '新条目';
+fire(btnByText(editor, '保存'), 'click');
+await flush();
+const cardSaved = saves.filter((s) => s.type === 'character').pop().vars['企鹅提词板'];
+check('旧键: 本卡池连同旧条目一起存到新键', cardSaved.entries.map((e) => e.title), ['更早的本卡条目', '新条目']);
+check('旧键: 本卡池只清掉自己接管的那个旧键', deleted, ['character:角色名注入']);
+
+// 通用池：隐藏悬浮球会保存设置，顺带落盘
+fire(doc.getElementById('rpt-ball'), 'contextmenu');
+await flush();
+const globalSaved = saves.filter((s) => s.type === 'global').pop().vars['企鹅提词板'];
+check('旧键: 通用池取较新的旧键，条目和设置一起存到新键', [globalSaved.entries.map((e) => e.title), globalSaved.settings.theme], [['旧通用条目'], 'dark']);
+check('旧键: 通用池只清掉自己接管的那个旧键', deleted, ['character:角色名注入', 'global:角色提词器']);
+check('旧键: 通用池里只剩新键和没接管的残留键', Object.keys(tables.global), ['角色名注入', '企鹅提词板']);
+} finally {
+TavernHelper.deleteVariable = origDelete;
+}
 }
 
 function report() {
@@ -574,6 +623,7 @@ main()
 .then(dialogTextScenario)
 .then(copyLogsScenario)
 .then(importJsonScenario)
+.then(legacyKeyScenario)
 .then(report)
 .catch((e) => {
 console.error('测试驱动出错：', e && e.stack? e.stack: e);

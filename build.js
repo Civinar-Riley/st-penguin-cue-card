@@ -1,28 +1,28 @@
 // Copyright (C) 2026 Civinar-Riley
 
 /**
- * 构建脚本：把 src/角色提词器.js 打包成可导入酒馆助手的脚本 JSON。
+ * 构建脚本：把 src/企鹅提词板.js 打包成可导入酒馆助手的脚本 JSON。
  *
  * 用法：node build.js
  *
  * 产出（dist/）：
- *   角色提词器-v<版本>.json      固定版：完整代码打进 JSON，导入酒馆助手用
- *   角色提词器-v<版本>.full.js   完整 JS 源码（便于测试切片与排查）
- *   角色提词器-自动更新.json      自动更新版：加载器，每次打开酒馆从 CDN 拉最新发布版
+ *   企鹅提词板-v<版本>.json      固定版：完整代码打进 JSON，导入酒馆助手用
+ *   企鹅提词板-v<版本>.full.js   完整 JS 源码（便于测试切片与排查）
+ *   企鹅提词板-自动更新.json      自动更新版：加载器，每次打开酒馆从 CDN 拉最新发布版
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const ROOT = __dirname;
-const SRC = path.join(ROOT, 'src', '角色提词器.js');
+const SRC = path.join(ROOT, 'src', '企鹅提词板.js');
 const DIST = path.join(ROOT, 'dist');
 const ID_FILE = path.join(ROOT, '.script-id');
-const BUTTON_NAME = '角色提词器';
+const BUTTON_NAME = '企鹅提词板';
 // 自动更新版（加载器）从 CDN 拉代码：不带版本号 = jsdelivr 自动解析到最新的 GitHub Release
-const LOADER_NAME = '角色提词器（自动更新）';
+const LOADER_NAME = '企鹅提词板（自动更新）';
 const CDN_BASE = 'https://testingcf.jsdelivr.net/gh/Civinar-Riley/st-penguin-cue-card';
-const CDN_FILE = 'src/角色提词器.js';
+const CDN_FILE = 'src/企鹅提词板.js';
 
 // 源码统一成 LF 再打包：Windows 上 Git 默认 autocrlf=true，检出来是 CRLF，
 // 不处理的话 dist 里嵌着源码的 JSON 会随检出方式变来变去（内容其实一个字没改）
@@ -35,7 +35,7 @@ if (!versionMatch) {
   process.exit(1);
 }
 const version = versionMatch[1];
-const scriptName = `角色提词器 v${version}`;
+const scriptName = `企鹅提词板 v${version}`;
 
 /**
  * 脚本 id 跟着名称走：名称变了就换一个新 id。
@@ -70,7 +70,7 @@ if (!idRecord.loaderId) {
 fs.writeFileSync(ID_FILE, JSON.stringify({ name: scriptName, id: scriptId, loaderId: idRecord.loaderId }, null, 2), 'utf8');
 
 const info = [
-  `角色提词器 v${version}`,
+  `企鹅提词板 v${version}`,
   '',
   '【这是什么】',
   '一个悬浮在酒馆输入框上方的快捷面板。把常写的角色名、台词格式、Markdown 格式',
@@ -78,7 +78,7 @@ const info = [
   '也不用每次都敲一遍引号。',
   '',
   '【怎么用】',
-  '1. 点输入框上方的脚本按钮「角色提词器」，或屏幕上的 🐧 悬浮球，打开面板',
+  '1. 点输入框上方的脚本按钮「企鹅提词板」，或屏幕上的 🐧 悬浮球，打开面板',
   '2. 点面板里的条目 → 内容进入输入框，光标停在预设位置 → 接着打字',
   '',
   '【条目是什么】',
@@ -137,7 +137,7 @@ const loaderInfo = [
   '',
   `加载地址：${CDN_BASE}/${CDN_FILE}`,
   '',
-  '需要联网。想让版本固定不变，请改用固定版的导入文件（角色提词器-v版本号.json）。',
+  '需要联网。想让版本固定不变，请改用固定版的导入文件（企鹅提词板-v版本号.json）。',
   '两个版本别同时启用。功能说明与固定版相同。',
 ].join('\n');
 
@@ -157,9 +157,9 @@ const loaderJson = {
 };
 
 fs.mkdirSync(DIST, { recursive: true });
-const jsonPath = path.join(DIST, `角色提词器-v${version}.json`);
-const jsPath = path.join(DIST, `角色提词器-v${version}.full.js`);
-const loaderPath = path.join(DIST, '角色提词器-自动更新.json');
+const jsonPath = path.join(DIST, `企鹅提词板-v${version}.json`);
+const jsPath = path.join(DIST, `企鹅提词板-v${version}.full.js`);
+const loaderPath = path.join(DIST, '企鹅提词板-自动更新.json');
 
 fs.writeFileSync(jsonPath, JSON.stringify(scriptJson, null, 2), 'utf8');
 fs.writeFileSync(jsPath, source, 'utf8');
