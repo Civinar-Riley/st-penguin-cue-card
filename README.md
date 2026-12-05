@@ -4,7 +4,7 @@
 
 **SillyTavern（酒馆）的快捷注入面板脚本 · 角色名、台词格式、Markdown 格式存成条目，点一下注入输入框并定位光标**
 
-[![version](https://img.shields.io/badge/version-1.3.2-blue?style=flat-square)](./dist)
+[![release](https://img.shields.io/github/v/release/Civinar-Riley/st-penguin-cue-card?style=flat-square&color=blue)](https://github.com/Civinar-Riley/st-penguin-cue-card/releases)
 ![platform](https://img.shields.io/badge/platform-SillyTavern%201.18%2B-blue?style=flat-square)
 ![requires](https://img.shields.io/badge/requires-%E9%85%92%E9%A6%86%E5%8A%A9%E6%89%8B%204.0%2B-blue?style=flat-square)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen?style=flat-square)
@@ -96,7 +96,7 @@
 | 文件 | 适合 | 更新方式 |
 | :--- | :--- | :--- |
 | [`dist/企鹅提词板-v1.3.2.json`](./dist/企鹅提词板-v1.3.2.json)（固定版） | 想锁定版本，或酒馆不能联网 | 手动：下载新版本的 JSON 重新导入 |
-| [`dist/企鹅提词板-自动更新.json`](./dist/企鹅提词板-自动更新.json)（自动更新版） | 想一直用最新版 | 自动：每次打开酒馆从 CDN 加载仓库里最新的源码 |
+| [`dist/企鹅提词板-自动更新.json`](./dist/企鹅提词板-自动更新.json)（自动更新版） | 想一直用最新版 | 自动：每次打开酒馆从 CDN 加载最新发布的版本（Release） |
 
 1. 下载上表中的一个文件
 2. 酒馆 → 酒馆助手 → 脚本库 → 导入，选择该文件
@@ -238,7 +238,7 @@ A：面板底部「日志」→「复制」，把复制到的内容贴给作者�
 
 </details>
 
-> 每个版本只保留当版的固定版文件，当前是 `dist/企鹅提词板-v1.3.2.json`；`dist/企鹅提词板-自动更新.json` 不带版本号，始终加载仓库里最新的源码。版本号以源码的 `SCRIPT_VERSION` 为准，v1.3.1 及更早的条目沿用项目既有记录。
+> 每个版本只保留当版的固定版文件，当前是 `dist/企鹅提词板-v1.3.2.json`；`dist/企鹅提词板-自动更新.json` 不带版本号，始终加载最新发布的 Release。版本号以源码的 `SCRIPT_VERSION` 为准，v1.3.1 及更早的条目沿用项目既有记录。
 
 ## 📜 声明与授权
 
