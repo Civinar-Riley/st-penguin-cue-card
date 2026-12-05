@@ -1,0 +1,581 @@
+// Copyright (C) 2026 Civinar-Riley
+
+/**
+* NPC列表的界面驱动测试（用假酒馆环境跑完整脚本）。
+*
+* 用法：node test/test-npc-ui.js
+*
+* 为什么需要这个测试：纯函数测试只能证明「算得对」，证明不了「界面接得上」——
+* 页签切换、扫描时序、勾选状态、导入落盘这些环节只有把真实脚本跑起来才看得见。
+* 这里用一个最小假 DOM + 假酒馆助手 API 把整个脚本启动起来，
+* 然后像用户一样：开面板 → 点批量导入 → 等 NPC 扫描 → 取消勾选一个 → 导入 → 重新打开验证去重。
+*/
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const SRC = path.join(__dirname, '..', 'src', '角色提词器.js');
+const source = fs.readFileSync(SRC, 'utf8');
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+function check(name, actual, expected) {
+const a = JSON.stringify(actual);
+const e = JSON.stringify(expected);
+if (a === e) pass++;
+else { fail++; failures.push(`${name}\n 期望: ${e}\n 实际: ${a}`);}
+}
+
+/* ---------- 最小假 DOM（只实现脚本真正用到的那部分） ---------- */
+
+function camel(s) { return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());}
+
+function matchSimple(node, sel) {
+if (!node || node.nodeType!== 1) return false;
+const m = sel.match(/^([a-zA-Z][\w-]*)?((?:[.#][\w-]+|\[[^\]]+\])*)$/);
+if (!m) return false;
+if (m[1] && node.tagName!== m[1].toUpperCase()) return false;
+const rest = m[2] || '';
+for (const part of rest.match(/[.#][\w-]+|\[[^\]]+\]/g) || []) {
+if (part[0] === '.') {
+if (!node.classList.contains(part.slice(1))) return false;
+} else if (part[0] === '#') {
+if (node.id!== part.slice(1)) return false;
+} else {
+const am = part.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/);
+if (!am) return false;
+const attr = am[1];
+let val;
+if (attr.startsWith('data-')) val = node.dataset[camel(attr.slice(5))];
+else if (attr === 'id') val = node.id;
+else val = node.attrs[attr];
+if (am[2] === undefined) { if (val === undefined) return false;}
+else if (String(val)!== am[2]) return false;
+}
+}
+return true;
+}
+
+function matchesAny(node, selector) {
+return selector.split(',').some((s) => matchSimple(node, s.trim()));
+}
+
+class FakeNode {
+constructor(tag) {
+this.nodeType = tag === '#text'? 3: 1;
+this.tagName = String(tag).toUpperCase();
+this.children = [];
+this.parent = null;
+this.parentElement = null;
+this.dataset = {};
+this.attrs = {};
+this.id = '';
+this.style = { cssText: ''};
+this.value = '';
+this.checked = false;
+this.disabled = false;
+this.offsetWidth = 420;
+this.offsetHeight = 300;
+this._text = '';
+this._classes = new Set();
+this._listeners = {};
+const classes = this._classes;
+this.classList = {
+add: (c) => classes.add(c),
+remove: (c) => classes.delete(c),
+contains: (c) => classes.has(c),
+toggle: (c, force) => {
+const on = force === undefined?!classes.has(c):!!force;
+if (on) classes.add(c); else classes.delete(c);
+return on;
+},
+};
+Object.defineProperty(this, 'className', {
+get() { return [...classes].join(' ');},
+set(v) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));},
+});
+Object.defineProperty(this, 'textContent', {
+get() { return this._text + this.children.map((c) => c.textContent).join('');},
+set(v) { this.children = []; this._text = String(v == null? '': v);},
+});
+}
+
+setAttribute(k, v) {
+this.attrs[k] = v;
+if (k === 'id') this.id = v;
+}
+
+getAttribute(k) { return k === 'id'? this.id: this.attrs[k];}
+
+appendChild(node) {
+if (node.tagName === '#FRAGMENT') {
+for (const c of [...node.children]) this.appendChild(c);
+return node;
+}
+if (node.parent) node.remove();
+node.parent = this;
+node.parentElement = this.nodeType === 1? this: null;
+this.children.push(node);
+return node;
+}
+
+remove() {
+if (this.parent) {
+this.parent.children = this.parent.children.filter((c) => c!== this);
+this.parent = null;
+this.parentElement = null;
+}
+}
+
+contains(other) {
+let n = other;
+while (n) { if (n === this) return true; n = n.parent;}
+return false;
+}
+
+closest(selector) {
+let n = this;
+while (n) {
+if (n.nodeType === 1 && matchesAny(n, selector)) return n;
+n = n.parent;
+}
+return null;
+}
+
+_walk(out) {
+for (const c of this.children) {
+if (c.nodeType === 1) { out.push(c); c._walk(out);}
+}
+return out;
+}
+
+querySelectorAll(selector) {
+return this._walk([]).filter((n) => matchesAny(n, selector));
+}
+
+querySelector(selector) {
+return this.querySelectorAll(selector)[0] || null;
+}
+
+addEventListener(type, fn, opts) {
+const capture = opts === true ||!!(opts && opts.capture);
+const once =!!(opts && opts.once);
+(this._listeners[type] = this._listeners[type] || []).push({ fn, capture, once});
+}
+
+removeEventListener(type, fn) {
+if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter((l) => l.fn!== fn);
+}
+
+getBoundingClientRect() { return { left: 100, top: 100, width: 420, height: 300, right: 520, bottom: 400};}
+focus() {}
+setSelectionRange() {}
+select() {}
+}
+
+function makeDoc() {
+const root = new FakeNode('html');
+const head = new FakeNode('head');
+const body = new FakeNode('body');
+root.appendChild(head);
+root.appendChild(body);
+const doc = {
+documentElement: root,
+head,
+body,
+readyState: 'complete',
+createElement: (tag) => new FakeNode(tag),
+createTextNode: (text) => { const n = new FakeNode('#text'); n._text = String(text); return n;},
+createDocumentFragment: () => new FakeNode('#fragment'),
+getElementById: (id) => root._walk([]).find((n) => n.id === id) || null,
+querySelector: (sel) => root.querySelector(sel),
+querySelectorAll: (sel) => root.querySelectorAll(sel),
+addEventListener: (t, fn, o) => root.addEventListener(t, fn, o),
+removeEventListener: (t, fn) => root.removeEventListener(t, fn),
+execCommand: () => true,
+_root: root,
+};
+root.parent = doc;
+return doc;
+}
+
+/** 派发事件：先捕获（根→目标）后冒泡（目标→根），stopPropagation 生效 */
+function fire(node, type, props) {
+const path = [];
+let n = node;
+while (n && n.nodeType === 1) { path.push(n); n = n.parent;}
+const evt = Object.assign({
+type, target: node, button: 0, key: '',
+preventDefault() {}, stopPropagation() { this._stop = true;},
+}, props || {});
+const run = (list) => {
+for (const { node: cur, capture} of list) {
+if (evt._stop) return;
+const ls = (cur._listeners[type] || []).filter((l) => l.capture === capture);
+for (const l of ls) {
+if (l.once) cur.removeEventListener(type, l.fn);
+l.fn(evt);
+if (evt._stop) return;
+}
+}
+};
+run([...path].reverse().map((x) => ({ node: x, capture: true})));
+run(path.map((x) => ({ node: x, capture: false})));
+return evt;
+}
+
+async function flush(times = 60) {
+for (let i = 0; i < times; i++) await new Promise((r) => setImmediate(r));
+}
+
+/* ---------- 假酒馆助手 API ---------- */
+
+const books = {
+'江湖书': [
+{ uid: 1, name: 'NPC-徐渭', content: '徐渭，二十七岁，冷漠剑客。性格孤僻，外貌清瘦，佩剑霜白。', enabled: true, strategy: { keys: ['徐渭', '渭哥']}},
+{ uid: 2, name: '青云城', content: '青云城位于大陆东部，人口三万，建筑多为青砖，街道宽阔。', enabled: true, strategy: { keys: ['青云城']}},
+{ uid: 3, name: '灵气规则', content: '灵气复苏，修炼分九境。', enabled: true, strategy: { keys: ['灵气']}},
+],
+'聊天书': [
+{ uid: 1, name: '柳娘', content: '柳娘是云来客栈的老板娘，性格爽利，声音清脆，穿着素色衣裙。', enabled: true, strategy: { keys: ['柳娘']}},
+{ uid: 2, name: '杜衡', content: '杜衡，性格沉稳，外貌儒雅，是退隐的御医。', enabled: false, strategy: { keys: ['杜衡']}},
+],
+};
+
+const chat = [
+{ message_id: 0, name: '旁白', role: 'assistant', message: '\u3010沈砚\u3011你终于来了。'},
+{ message_id: 1, name: '林澈', role: 'assistant', message: '柳娘：“客官里边请。”'},
+{ message_id: 2, name: '阿宁', role: 'user', message: '徐渭：“好。”'},
+{ message_id: 3, name: '林澈', role: 'assistant', message: '一个叫阿棠的卖花女走过。\n阿棠：“买花吗？”'},
+{ message_id: 4, name: '林澈', role: 'assistant', message: '林澈：“走吧。”\n阿宁：“嗯。”'},
+];
+
+const tables = { global: {}, character: {}};
+const saves = [];
+const eventHandlers = {};
+let scriptButtons = null;
+
+const TavernHelper = {
+getVariables: (opt) => tables[opt && opt.type === 'character'? 'character': 'global'],
+insertOrAssignVariables: async (vars, opt) => {
+const key = opt && opt.type === 'character'? 'character': 'global';
+const copy = JSON.parse(JSON.stringify(vars));
+Object.assign(tables[key], copy);
+saves.push({ type: key, vars: copy});
+},
+deleteVariable: async () => {},
+getTavernVersion: () => '1.19.0',
+getTavernHelperVersion: () => '4.5.0',
+getCurrentCharacterName: () => '林澈',
+getCurrentPersonaName: () => '阿宁',
+getCharWorldbookNames: async () => ({ primary: '江湖书', additional: []}),
+getChatWorldbookName: async () => '聊天书',
+getGlobalWorldbookNames: () => [],
+getWorldbook: async (name) => books[name] || [],
+getCharacter: () => ({ first_messages: ['\u3010沈砚\u3011你终于来了。\n林澈：“走吧。”']}),
+getLastMessageId: () => 4,
+getChatMessages: (range) => {
+if (range!== '0-4') throw new Error(`意外的聊天范围：${range}`);
+return chat;
+},
+};
+
+function makeSandbox() {
+const doc = makeDoc();
+const sandbox = {
+console,
+setTimeout, clearTimeout, setInterval, clearInterval,
+Date, Math, JSON, Promise, Number, String, Array, Object, Set, Map, RegExp, Error,
+crypto: require('crypto').webcrypto,
+document: doc,
+innerWidth: 1280,
+innerHeight: 800,
+navigator: { clipboard: { writeText: async () => {}}},
+toastr: { success() {}, warning() {}, error() {}, info() {}},
+TavernHelper,
+tavern_events: { CHAT_CHANGED: 'chat_id_changed'},
+appendInexistentScriptButtons: (btns) => { scriptButtons = btns;},
+getButtonEvent: (name) => `btn:${name}`,
+eventOn: (ev, fn) => { eventHandlers[ev] = fn;},
+getComputedStyle: () => ({ backgroundColor: 'rgb(255, 255, 255)'}),
+addEventListener: (t, fn, o) => doc._root.addEventListener(t, fn, o),
+removeEventListener: (t, fn) => doc._root.removeEventListener(t, fn),
+};
+sandbox.window = sandbox;
+sandbox.parent = sandbox;
+sandbox.globalThis = sandbox;
+sandbox.$ = (arg) => {
+if (typeof arg === 'function') { arg(); return undefined;}
+return { on() {}, off() {}};
+};
+return { sandbox, doc};
+}
+
+/* ---------- 驱动流程 ---------- */
+
+async function main() {
+const { sandbox, doc} = makeSandbox();
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: '角色提词器.js'});
+await flush();
+
+check('启动: 脚本按钮已注册', scriptButtons && scriptButtons[0] && scriptButtons[0].name, '角色提词器');
+check('启动: 按钮事件已绑定', typeof eventHandlers['btn:角色提词器'], 'function');
+
+// 开面板
+eventHandlers['btn:角色提词器']();
+await flush(10);
+const panel = doc.getElementById('rpt-panel');
+check('面板: 已打开',!!panel &&!panel.classList.contains('rpt-hidden'), true);
+
+// 点批量导入
+const importBtn = panel.querySelector('[data-act="import"]');
+fire(importBtn, 'click');
+await flush();
+
+const mask = doc.querySelector('.rpt-modal-mask');
+check('弹窗: 已打开',!!mask, true);
+const tabs = mask.querySelectorAll('.rpt-tab');
+check('弹窗: 三个页签', tabs.map((t) => t.textContent), ['NPC列表', '从世界书导入', '批量粘贴']);
+check('弹窗: 默认 NPC 页签', tabs[0].classList.contains('rpt-active'), true);
+
+const items = mask.querySelectorAll('.rpt-check-item');
+const names = items.map((it) => it.querySelector('.rpt-check-name').textContent);
+check('扫描: 找到五个 NPC', items.length, 5);
+check('扫描: 含停用的世界书 NPC', names.some((n) => n.startsWith('杜衡') && n.includes('世界书已停用')), true);
+check('扫描: 徐渭排第一', names[0].startsWith('徐渭'), true);
+check('扫描: 含聊天书 NPC', names.some((n) => n.startsWith('柳娘')), true);
+check('扫描: 含开场白 NPC', names.some((n) => n.startsWith('沈砚')), true);
+check('扫描: 含聊天新 NPC', names.some((n) => n.startsWith('阿棠')), true);
+check('扫描: 地点被排除', names.some((n) => n.startsWith('青云城')), false);
+check('扫描: 主角色被排除', names.some((n) => n.startsWith('林澈')), false);
+check('扫描: 人设被排除', names.some((n) => n.startsWith('阿宁')), false);
+check('扫描: 徐渭带世界书与聊天标签', names[0].includes('世界书') && names[0].includes('聊天·第2楼'), true);
+check('扫描: 阿棠带登场楼层', names.find((n) => n.startsWith('阿棠')).includes('聊天·第3楼'), true);
+
+const hint = mask.querySelector('.rpt-hint').textContent;
+check('扫描: 汇总文案', hint.includes('已扫描 2 本世界书、5 条聊天记录'), true);
+
+const boxes = items.map((it) => it.querySelector('input'));
+const duhengIdx = names.findIndex((n) => n.startsWith('杜衡'));
+check('勾选: 高可信默认勾选', boxes.every((b, i) => i === duhengIdx || b.checked), true);
+check('勾选: 停用条目不自动勾', boxes[duhengIdx].checked, false);
+
+// 取消勾选阿棠
+const atangIdx = names.findIndex((n) => n.startsWith('阿棠'));
+boxes[atangIdx].checked = false;
+fire(boxes[atangIdx], 'change');
+const status = mask.querySelectorAll('.rpt-hint').map((h) => h.textContent).join(' ');
+check('勾选: 状态更新为已选 3 个', status.includes('已选 3 个'), true);
+
+// 导入
+const importNpcBtn = mask.querySelectorAll('.rpt-btn').find((b) => b.textContent === '导入所选NPC');
+fire(importNpcBtn, 'click');
+await flush();
+
+check('导入: 弹窗已关闭', doc.querySelector('.rpt-modal-mask'), null);
+const cardSave = saves.filter((s) => s.type === 'character').pop();
+const saved = cardSave.vars['角色提词器'];
+check('导入: 落盘三条', saved.entries.map((e) => e.title), ['徐渭', '柳娘', '沈砚']);
+const xuwei = saved.entries.find((e) => e.title === '徐渭');
+check('导入: 世界书来源保持旧形态', xuwei.source.type, 'worldbook');
+check('导入: 描述带出处', xuwei.desc.includes('世界书「江湖书」'), true);
+check('导入: 注入内容', xuwei.content, '徐渭：“|”');
+const shenyan = saved.entries.find((e) => e.title === '沈砚');
+check('导入: 聊天来源标记', shenyan.source.type, 'npc');
+check('导入: 世界书导入记录同步', saved.importedWorldbookEntries['江湖书'].includes('NPC-徐渭'), true);
+check('导入: 聊天书导入记录同步', saved.importedWorldbookEntries['聊天书'].includes('柳娘'), true);
+check('导入: 面板列表已刷新', panel.querySelectorAll('.rpt-item').length, 3);
+
+// 重新打开：已导入的不再出现，只剩阿棠
+fire(importBtn, 'click');
+await flush();
+const mask2 = doc.querySelector('.rpt-modal-mask');
+const items2 = mask2.querySelectorAll('.rpt-check-item');
+check('重扫: 只剩未导入的两个', items2.length, 2);
+const names2 = items2.map((it) => it.querySelector('.rpt-check-name').textContent);
+check('重扫: 剩下阿棠与杜衡', names2.some((n) => n.startsWith('阿棠')) && names2.some((n) => n.startsWith('杜衡')), true);
+const hint2 = mask2.querySelector('.rpt-hint').textContent;
+check('重扫: 提示已跳过已导入', hint2.includes('已跳过'), true);
+
+// 切到旧世界书页签：已导入的世界书 NPC 不重复列出，地点条目仍可导入
+const wbTab = mask2.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'worldbook');
+fire(wbTab, 'click');
+await flush();
+const wbNames = mask2.querySelectorAll('.rpt-check-item').map((it) => it.querySelector('.rpt-check-name').textContent);
+check('旧页签: 已导入 NPC 不重复', wbNames.some((n) => n === 'NPC-徐渭' || n === '柳娘'), false);
+check('旧页签: 地点条目仍在', wbNames.includes('青云城'), true);
+}
+
+/* ---------- 以下场景各起一个全新的假酒馆，互不串数据 ---------- */
+
+/** 清掉上一个场景留下的条目与落盘记录 */
+function resetData() {
+tables.global = {};
+tables.character = {};
+saves.length = 0;
+}
+
+/** 起一个全新的假酒馆并打开面板；beforeRun 用来在脚本启动前改沙箱里的东西 */
+async function bootPanel(beforeRun) {
+const { sandbox, doc} = makeSandbox();
+if (beforeRun) beforeRun({ sandbox, doc});
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: '角色提词器.js'});
+await flush();
+eventHandlers['btn:角色提词器']();
+await flush(10);
+return { sandbox, doc, panel: doc.getElementById('rpt-panel')};
+}
+
+const btnByText = (root, text) => root.querySelectorAll('.rpt-btn').find((b) => b.textContent === text);
+const modalOf = (doc) => doc.querySelector('.rpt-modal-mask');
+/** 等真实时间：flush 只排空微任务与 setImmediate，等不到脚本里的 setTimeout */
+const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------- 旧世界书页签：不同世界书里的同名条目要能分开勾 ---------- */
+
+async function worldbookTabScenario() {
+// 主世界书和附加世界书各有一条「徐渭」：勾选状态按候选各记各的，
+// 否则勾一个等于勾两个，导入出两条重复条目
+books['甲书'] = [
+{ uid: 1, name: '徐渭', content: '甲书里的徐渭，冷漠剑客。', enabled: true},
+{ uid: 2, name: '青云城', content: '城池设定。', enabled: true},
+];
+books['乙书'] = [{ uid: 1, name: '徐渭', content: '乙书里的徐渭，话痨书生。', enabled: true}];
+const origBinds = TavernHelper.getCharWorldbookNames;
+TavernHelper.getCharWorldbookNames = async () => ({ primary: '甲书', additional: ['乙书']});
+resetData();
+
+const { doc, panel} = await bootPanel();
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const mask = modalOf(doc);
+fire(mask.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'worldbook'), 'click');
+await flush();
+
+const items = () => mask.querySelectorAll('.rpt-check-item');
+const previewOf = (item) => item.querySelector('.rpt-check-preview').textContent;
+check('世界书页签: 两本书的同名条目都列出', items().map(previewOf).filter((p) => p.includes('徐渭')).length, 2);
+
+// 只勾甲书那条，再触发一次重绘（过滤框输入后 120ms 重绘），看勾选有没有串到乙书那条上
+const jiaBox = items().find((item) => previewOf(item).startsWith('甲书')).querySelector('input');
+jiaBox.checked = true;
+fire(jiaBox, 'change');
+fire(mask.querySelector('.rpt-input'), 'input');
+await new Promise((r) => setTimeout(r, 200));
+check('世界书页签: 重绘后只勾了点过的那一条', items().filter((item) => item.querySelector('input').checked).map(previewOf), ['甲书里的徐渭，冷漠剑客。']);
+
+fire(btnByText(mask, '导入所选'), 'click');
+await flush();
+const saved = saves.filter((s) => s.type === 'character').pop().vars['角色提词器'];
+check('世界书页签: 只导入一条', saved.entries.map((e) => [e.title, e.source.worldbook]), [['徐渭', '甲书']]);
+check('世界书页签: 弹窗已关闭', modalOf(doc), null);
+
+delete books['甲书'];
+delete books['乙书'];
+TavernHelper.getCharWorldbookNames = origBinds;
+}
+
+/* ---------- 弹窗文案：不能出现没渲染的 Markdown 粗体标记 ---------- */
+
+async function dialogTextScenario() {
+tables.global = { '角色提词器': { version: 1, entries: [{ id: 'g1', title: '旧条目', desc: '', content: '甲：“|”'}], importedWorldbookEntries: {}}};
+tables.character = { '角色提词器': { version: 1, entries: [{ id: 'c1', title: '本卡条目', desc: '', content: '乙：“|”'}], importedWorldbookEntries: {}}};
+saves.length = 0;
+
+const { doc, panel} = await bootPanel();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+const settings = modalOf(doc);
+check('文案: 设置弹窗没有裸露的 ** 标记', settings.textContent.includes('**'), false);
+check('文案: 本卡池风险说明是真加粗', settings.querySelectorAll('b').map((b) => b.textContent), ['角色卡自己', '更新或替换角色卡会让本卡条目变成新卡里的内容']);
+
+fire(btnByText(settings, '清空数据…'), 'click');
+await flush();
+const clear = modalOf(doc);
+check('文案: 清空数据弹窗没有裸露的 ** 标记', clear.textContent.includes('**'), false);
+check('文案: 清空数据里的强调是真加粗', clear.querySelectorAll('b').map((b) => b.textContent), ['不可撤销', '当前打开的那张卡']);
+
+// 点「清空通用池」→ 点一次「继续」，第二次确认框的正文也不能带星号
+// （清空按钮是关掉弹窗后隔一个定时器才弹确认框的，flush 等不到，要等真实时间）
+fire(btnByText(clear, '清空通用池'), 'click');
+await tick();
+fire(btnByText(modalOf(doc), '继续'), 'click');
+await flush();
+const second = modalOf(doc);
+check('文案: 第二次确认框已弹出', second.querySelector('h3').textContent, '清空 「通用」池（第 2/3 次确认）');
+check('文案: 第二次确认框没有裸露的 ** 标记', second.textContent.includes('**'), false);
+check('文案: 第二次确认框强调全部删除', second.querySelectorAll('b').map((b) => b.textContent), ['全部删除']);
+
+fire(btnByText(second, '取消'), 'click');
+await flush();
+check('文案: 取消后条目原样保留', tables.global['角色提词器'].entries.map((e) => e.title), ['旧条目']);
+}
+
+/* ---------- 复制日志：失败不能报成功 ---------- */
+
+async function copyLogsScenario() {
+resetData();
+// 手机用 http 访问酒馆时页面没有 clipboard 接口，只能走 execCommand；两条通道都失败要如实报失败
+let successToasts = 0;
+const { panel} = await bootPanel(({ sandbox, doc: fakeDoc}) => {
+sandbox.navigator.clipboard = undefined;
+fakeDoc.execCommand = () => false;
+sandbox.toastr.success = () => { successToasts++; };
+});
+fire(panel.querySelector('[data-act="copyLogs"]'), 'click');
+check('复制日志: 失败时状态栏报失败', panel.querySelector('.rpt-status').textContent, '日志复制失败，请手动复制');
+check('复制日志: 失败时不弹成功提示', successToasts, 0);
+}
+
+/* ---------- 导入 JSON：文件内部重名的条目不能悄悄丢 ---------- */
+
+async function importJsonScenario() {
+resetData();
+const { doc, panel} = await bootPanel();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+fire(btnByText(modalOf(doc), '导入条目…'), 'click');
+
+// 导出文件里通用池和本卡池各有一条「徐渭」，选「全部导入通用池」时两条都要留下
+modalOf(doc).querySelector('.rpt-textarea').value = JSON.stringify({
+__角色提词器__: true, version: 1, cardName: '某张卡',
+global: [{ id: 'a1', title: '徐渭', desc: '', content: '徐渭：“|”'}],
+card: [{ id: 'b1', title: '徐渭', desc: '', content: '徐渭（本卡）：“|”'}],
+});
+fire(btnByText(modalOf(doc), '下一步'), 'click');
+await flush();
+const confirmMask = modalOf(doc);
+const target = confirmMask.querySelector('select');
+target.value = 'global';
+fire(target, 'change');
+check('导入JSON: 计划摘要写明两条都导入', confirmMask.textContent.includes('将导入：通用池 2 条，本卡池 0 条。'), true);
+
+fire(btnByText(confirmMask, '确认导入'), 'click');
+await flush();
+check('导入JSON: 弹窗已关闭', modalOf(doc), null);
+const saved = saves.filter((s) => s.type === 'global').pop().vars['角色提词器'];
+check('导入JSON: 文件内重名的两条都保留', saved.entries.map((e) => e.title), ['徐渭', '徐渭 2']);
+check('导入JSON: 两条内容各自原样', saved.entries.map((e) => e.content), ['徐渭：“|”', '徐渭（本卡）：“|”']);
+}
+
+function report() {
+console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
+if (fail) {
+console.log('\n失败详情：');
+for (const f of failures) console.log(` ✗ ${f}`);
+process.exit(1);
+}
+console.log('全部通过 ✓');
+}
+
+main()
+.then(worldbookTabScenario)
+.then(dialogTextScenario)
+.then(copyLogsScenario)
+.then(importJsonScenario)
+.then(report)
+.catch((e) => {
+console.error('测试驱动出错：', e && e.stack? e.stack: e);
+process.exit(1);
+});
