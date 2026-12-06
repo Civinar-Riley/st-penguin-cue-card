@@ -21,7 +21,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.3.3';
+  const SCRIPT_VERSION = '1.3.4';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -1079,8 +1079,11 @@
   }
 
   /**
-   * @param {() => void} [onFail] 两条通道都复制失败时的处理，不传就弹错误提示。
-   * 调用方要是会显示"已复制"，必须传：否则同步通道失败时它照样报成功
+   * 复制文本到剪贴板。返回 Promise<boolean>：只有任一通道确认成功才 resolve(true)；
+   * 两条通道都失败时先调 onFail（不传就弹错误提示）再 resolve(false)。
+   * @param {() => void} [onFail] 两条通道都复制失败时的处理。
+   * 显示"已复制"的调用方必须等 Promise 结果再报成功，不能同步乐观报告：
+   * 异步通道的失败同步抓不到，先报成功再失败就会出现成功与失败提示并存。
    */
   function copyToClipboard(text, onFail) {
     const fail = typeof onFail === 'function' ? onFail : () => toast('复制到剪贴板失败，请手动复制', 'error');
@@ -1099,24 +1102,23 @@
         return false;
       }
     };
+    const finish = (ok) => {
+      if (!ok) fail();
+      return ok;
+    };
 
     try {
       const cb = host.navigator && host.navigator.clipboard;
       if (cb && typeof cb.writeText === 'function') {
         const p = cb.writeText(text);
         if (p && typeof p.then === 'function') {
-          // 异步通道的失败同步抓不到：失败时退回 execCommand，再失败就明确报错
-          p.catch(() => {
-            if (!legacy()) fail();
-          });
-          return true;
+          // 异步通道失败时退回 execCommand，两条都失败才算失败
+          return p.then(() => true, () => finish(legacy()));
         }
-        return true;
+        return Promise.resolve(true);
       }
     } catch (e) { /* 落到 legacy */ }
-    const ok = legacy();
-    if (!ok) fail();
-    return ok;
+    return Promise.resolve(finish(legacy()));
   }
 
   /**
@@ -1127,9 +1129,11 @@
   function injectToInputBox(text, cursor, mode, separator) {
     const ta = findSendTextarea();
     if (!ta) {
-      const ok = copyToClipboard(text);
-      logError(`未找到酒馆输入框（试过 #send_textarea / #nonQRFormItems / #send_form / #form_sheld），${ok ? '已复制到剪贴板' : '复制也失败'}`);
-      toast(ok ? '未找到输入框，已复制到剪贴板' : '未找到输入框，注入失败', ok ? 'warning' : 'error');
+      // 复制结果要等确认后才能报：异步通道失败时不能先说"已复制"
+      copyToClipboard(text).then((ok) => {
+        logError(`未找到酒馆输入框（试过 #send_textarea / #nonQRFormItems / #send_form / #form_sheld），${ok ? '已复制到剪贴板' : '复制也失败'}`);
+        toast(ok ? '未找到输入框，已复制到剪贴板' : '未找到输入框，注入失败', ok ? 'warning' : 'error');
+      });
       return false;
     }
 
@@ -1711,10 +1715,12 @@
       else if (act === 'close') closePanel();
       else if (act === 'toggleLogs') toggleLogs();
       else if (act === 'copyLogs') {
-        // 复制失败时把状态栏改成失败，不能留着"已复制"
-        if (!copyToClipboard(logsToText(), () => setStatus('日志复制失败，请手动复制'))) return;
-        setStatus('日志已复制到剪贴板');
-        toast('日志已复制', 'success');
+        // 成功提示只在复制确认成功后发；失败时状态栏报失败，不能留着"已复制"
+        copyToClipboard(logsToText(), () => setStatus('日志复制失败，请手动复制')).then((ok) => {
+          if (!ok) return;
+          setStatus('日志已复制到剪贴板');
+          toast('日志已复制', 'success');
+        });
       } else if (act === 'clearLogs') {
         logs.length = 0;
         logErrorCount = 0;
@@ -3432,8 +3438,10 @@
       setTimeout(() => URL.revokeObjectURL(url), 2000);
       toast(`已导出 ${count} 条`, 'success');
     } catch (e) {
-      // 下载不可用（某些内嵌环境）：退回复制到剪贴板
-      if (copyToClipboard(text)) toast('已复制到剪贴板（文件下载不可用）');
+      // 下载不可用（某些内嵌环境）：退回复制到剪贴板；确认成功后才报"已复制"，失败走默认错误提示
+      copyToClipboard(text).then((ok) => {
+        if (ok) toast('已复制到剪贴板（文件下载不可用）');
+      });
     }
   }
 
@@ -3820,7 +3828,9 @@
         + 'border-radius:50%;display:flex;align-items:center;justify-content:center;'
         + 'background:#d9534f;color:#fff;font-size:18px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.4);';
       btn.addEventListener('click', () => {
-        if (copyToClipboard(`${TAG} 启动失败：${msg}`)) toast('错误信息已复制到剪贴板', 'info');
+        copyToClipboard(`${TAG} 启动失败：${msg}`).then((ok) => {
+          if (ok) toast('错误信息已复制到剪贴板', 'info');
+        });
       });
       doc.body.appendChild(btn);
     } catch (e) { /* ignore */ }

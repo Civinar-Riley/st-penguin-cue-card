@@ -1,6 +1,6 @@
 {
   "name": "role-prompter",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "private": true,
   "description": "企鹅提词板：SillyTavern 悬浮面板，点条目把角色名/台词格式注入输入框并定位光标",
   "scripts": {
