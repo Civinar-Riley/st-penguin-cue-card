@@ -119,7 +119,7 @@ function makeEnv({ textarea, selectorMiss = false } = {}) {
   };
 }
 
-function run({ textarea, selectorMiss, mode, text, cursor, quiet }) {
+function run({ textarea, selectorMiss, mode, text, cursor, quiet, prepare }) {
   const env = makeEnv({ textarea, selectorMiss });
   if (quiet) {
     // 故意触发异常的用例：把 console.error 静音，保持测试输出干净
@@ -130,6 +130,8 @@ function run({ textarea, selectorMiss, mode, text, cursor, quiet }) {
     `${pureCode}\n${injectCode}\n;globalThis.__fns = { findSendTextarea, injectToInputBox, copyToClipboard };`,
     env.sandbox,
   );
+  // 需要在注入前打桩的用例（如剪贴板失败）用 prepare 改 env
+  if (prepare) prepare(env);
   const ok = env.sandbox.__fns.injectToInputBox(text, cursor, mode);
   return { ok, env };
 }
@@ -190,16 +192,35 @@ function check(name, actual, expected) {
 }
 
 /* ---- 5. 找不到输入框 → 复制到剪贴板 ---- */
-{
-  const ta = makeTextarea('');
-  const { ok, env } = run({ textarea: ta, selectorMiss: true, mode: 'append', text: '徐渭：“”', cursor: 4 });
-  check('降级: 返回失败', ok, false);
-  check('降级: 复制了文本', env.copies, ['徐渭：“”']);
-  check('降级: 给了提示', env.toasts.length, 1);
-  check('降级: 提示类型', env.toasts[0].type, 'warning');
-  check('降级: 没有动输入框', ta.value, '');
-  check('降级: 记了一条错误日志', env.logs.filter((l) => l.level === 'error').length, 1);
-  check('降级: 日志说明了试过哪些选择器', /#send_textarea/.test(env.logs[0].msg), true);
+/* 复制结果要等 Promise 确认，提示与日志在微任务后才出现，所以这段是异步的（在文件末尾统一跑） */
+async function fallbackTests() {
+  {
+    const ta = makeTextarea('');
+    const { ok, env } = run({ textarea: ta, selectorMiss: true, mode: 'append', text: '徐渭：“”', cursor: 4 });
+    check('降级: 返回失败', ok, false);
+    check('降级: 复制了文本', env.copies, ['徐渭：“”']);
+    check('降级: 没有动输入框', ta.value, '');
+    await new Promise((r) => setTimeout(r, 0));
+    check('降级: 给了提示', env.toasts.length, 1);
+    check('降级: 提示类型', env.toasts[0].type, 'warning');
+    check('降级: 记了一条错误日志', env.logs.filter((l) => l.level === 'error').length, 1);
+    check('降级: 日志说明了试过哪些选择器', /#send_textarea/.test(env.logs[0].msg), true);
+  }
+  {
+    // 找不到输入框且复制也失败（异步拒绝 + execCommand 失败）：只能报注入失败，不能说"已复制"
+    const ta = makeTextarea('');
+    const { ok, env } = run({
+      textarea: ta, selectorMiss: true, mode: 'append', text: '徐渭：“”', cursor: 4,
+      prepare: (e) => {
+        e.sandbox.host.navigator = { clipboard: { writeText: () => Promise.reject(new Error('denied')) } };
+        e.sandbox.doc.execCommand = () => false;
+      },
+    });
+    check('降级失败: 返回失败', ok, false);
+    await new Promise((r) => setTimeout(r, 0));
+    check('降级失败: 提示是注入失败', env.toasts.map((t) => [t.msg, t.type]), [['复制到剪贴板失败，请手动复制', 'error'], ['未找到输入框，注入失败', 'error']]);
+    check('降级失败: 日志如实说复制也失败', /复制也失败/.test(env.logs[0].msg), true);
+  }
 }
 
 /* ---- 6. setSelectionRange 抛错时不崩（预期会打一条 console.error，已静音） ---- */
@@ -226,8 +247,8 @@ function check(name, actual, expected) {
   check('多行: 光标位置', ta.selection, [4, 4]);
 }
 
-/* ---- 9. 复制失败要通知调用方（调用方会显示"已复制"，不能被骗） ---- */
-/*        异步通道的结果要等 Promise 落定，所以这段是异步的 */
+/* ---- 9. 复制契约：Promise 只在确认成功后 resolve(true)（调用方会显示"已复制"，不能被骗） ---- */
+/*        旧契约异步通道同步返回 true，导致失败时成功提示已发出撤不回；新契约一律等结果 */
 
 async function copyFailureTests() {
   {
@@ -235,8 +256,8 @@ async function copyFailureTests() {
     const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
     env.sandbox.doc.execCommand = () => false;
     let failed = 0;
-    const ok = env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
-    check('复制失败: 同步通道返回 false', ok, false);
+    const ok = await env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
+    check('复制失败: 同步通道 resolve false', ok, false);
     check('复制失败: 同步通道通知了调用方', failed, 1);
     check('复制失败: 传了回调就不再弹默认提示', env.toasts.length, 0);
   }
@@ -244,19 +265,55 @@ async function copyFailureTests() {
     const ta = makeTextarea('');
     const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
     env.sandbox.doc.execCommand = () => false;
-    const ok = env.sandbox.__fns.copyToClipboard('日志');
+    const ok = await env.sandbox.__fns.copyToClipboard('日志');
     check('复制失败: 不传回调时弹默认错误提示', [ok, env.toasts.map((t) => t.type)], [false, ['error']]);
   }
   {
+    // 核心回归：异步拒绝 + execCommand 失败，Promise 必须 resolve false，
+    // 且在落定前不能给调用方任何"成功"信号（旧实现同步返回 true 就是这里出的事）
     const ta = makeTextarea('');
     const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
     env.sandbox.host.navigator = { clipboard: { writeText: () => Promise.reject(new Error('denied')) } };
     env.sandbox.doc.execCommand = () => false;
     let failed = 0;
-    const ok = env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
-    check('复制失败: 异步通道先返回 true', ok, true);
-    await new Promise((r) => setTimeout(r, 0));
-    check('复制失败: 异步通道两条都失败后也通知调用方', failed, 1);
+    let settled = null;
+    const p = env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
+    p.then((v) => { settled = v; });
+    check('复制失败: 异步未落定前不报成功也不报失败', [settled, failed], [null, 0]);
+    const ok = await p;
+    check('复制失败: 异步两条都失败 resolve false', ok, false);
+    check('复制失败: 异步两条都失败后通知调用方', failed, 1);
+  }
+  {
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    env.sandbox.host.navigator = { clipboard: { writeText: () => Promise.resolve() } };
+    let failed = 0;
+    const ok = await env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
+    check('复制成功: 异步通道 resolve true', [ok, failed, env.toasts.length], [true, 0, 0]);
+  }
+  {
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    env.sandbox.host.navigator = { clipboard: { writeText: () => Promise.reject(new Error('denied')) } };
+    // execCommand 保持默认成功：异步失败后兜底成功也算成功
+    let failed = 0;
+    const ok = await env.sandbox.__fns.copyToClipboard('日志', () => { failed++; });
+    check('复制成功: 异步失败但 execCommand 兜底成功', [ok, failed], [true, 0]);
+  }
+  {
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    // 无 clipboard 接口（host.navigator 为 null）：execCommand 成功即确认成功
+    const ok = await env.sandbox.__fns.copyToClipboard('日志');
+    check('复制成功: 同步通道 resolve true', [ok, env.copies], [true, ['日志']]);
+  }
+  {
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    env.sandbox.host.navigator = { clipboard: { writeText: () => { throw new Error('no gesture'); } } };
+    const ok = await env.sandbox.__fns.copyToClipboard('日志');
+    check('复制成功: writeText 同步抛错时落到 execCommand', ok, true);
   }
 }
 
@@ -270,7 +327,8 @@ function report() {
   console.log('全部通过 ✓');
 }
 
-copyFailureTests()
+fallbackTests()
+  .then(copyFailureTests)
   .then(report)
   .catch((e) => {
     console.error('测试驱动出错：', e && e.stack ? e.stack : e);

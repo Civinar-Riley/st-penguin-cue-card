@@ -558,8 +558,33 @@ fakeDoc.execCommand = () => false;
 sandbox.toastr.success = () => { successToasts++; };
 });
 fire(panel.querySelector('[data-act="copyLogs"]'), 'click');
+await flush();
 check('复制日志: 失败时状态栏报失败', panel.querySelector('.rpt-status').textContent, '日志复制失败，请手动复制');
 check('复制日志: 失败时不弹成功提示', successToasts, 0);
+
+// 异步通道拒绝 + execCommand 失败：成功提示不能先发（v1.3.4 前的 bug 是 success toast 与失败状态并存）
+resetData();
+successToasts = 0;
+const asyncFail = await bootPanel(({ sandbox, doc: fakeDoc}) => {
+sandbox.navigator.clipboard = { writeText: () => Promise.reject(new Error('denied')) };
+fakeDoc.execCommand = () => false;
+sandbox.toastr.success = () => { successToasts++; };
+});
+fire(asyncFail.panel.querySelector('[data-act="copyLogs"]'), 'click');
+await flush();
+check('复制日志: 异步失败时状态栏报失败', asyncFail.panel.querySelector('.rpt-status').textContent, '日志复制失败，请手动复制');
+check('复制日志: 异步失败时不弹成功提示', successToasts, 0);
+
+// 对照组：剪贴板正常时成功提示照常出现
+resetData();
+successToasts = 0;
+const okCase = await bootPanel(({ sandbox}) => {
+sandbox.toastr.success = () => { successToasts++; };
+});
+fire(okCase.panel.querySelector('[data-act="copyLogs"]'), 'click');
+await flush();
+check('复制日志: 成功时状态栏报成功', okCase.panel.querySelector('.rpt-status').textContent, '日志已复制到剪贴板');
+check('复制日志: 成功时弹成功提示', successToasts, 1);
 }
 
 /* ---------- 导入 JSON：文件内部重名的条目不能悄悄丢 ---------- */
