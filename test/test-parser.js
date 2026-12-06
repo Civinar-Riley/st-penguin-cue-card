@@ -328,6 +328,48 @@ const dupExclude = F.mergeNpcCandidates([
 ], { existingTitles: ['柳娘'] });
 check('合并: 跳过计数按人头', dupExclude.excludedCount, 1);
 
+/* ---------- v1.3.3 回归：别名复扫重现 / 群成员排除 ---------- */
+// 已导入老周后复扫：聊天侧以别名「掌柜」出现的同一人不能再以独立候选重现
+const aliasRescan = F.mergeNpcCandidates([
+  { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'] },
+  { name: '掌柜', aliases: [], score: 4, count: 1, firstMessageId: 3, sources: ['chat'] },
+], { existingTitles: ['老周'] });
+check('复扫去重: 别名不重现', aliasRescan.candidates.length, 0);
+check('复扫去重: 主名别名只计一人', aliasRescan.excludedCount, 1);
+// 顺序颠倒（别名候选在前）结果相同
+const aliasRescanRev = F.mergeNpcCandidates([
+  { name: '掌柜', aliases: [], score: 4, count: 1, firstMessageId: 3, sources: ['chat'] },
+  { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'] },
+], { existingTitles: ['老周'] });
+check('复扫去重: 顺序无关', aliasRescanRev.candidates.length, 0);
+check('复扫去重: 顺序无关计数', aliasRescanRev.excludedCount, 1);
+// 排除名单命中主名时，其别名同样被拦；别名链隔一层也拦得住
+const aliasChain = F.mergeNpcCandidates([
+  { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'] },
+  { name: '掌柜', aliases: ['周掌柜'], score: 4, sources: ['chat'] },
+  { name: '周掌柜', aliases: [], score: 3, sources: ['chat'] },
+  { name: '柳娘', aliases: [], score: 5, sources: ['chat'] },
+], { excludeNames: ['老周'] });
+check('复扫去重: 别名链全拦', aliasChain.candidates.map((c) => c.name), ['柳娘']);
+check('复扫去重: 别名链计一人', aliasChain.excludedCount, 1);
+// 未导入时正常别名合并不能被误伤
+const aliasMergeOk = F.mergeNpcCandidates([
+  { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'] },
+  { name: '掌柜', aliases: [], score: 4, count: 1, firstMessageId: 3, sources: ['chat'] },
+], { existingTitles: [], excludeNames: [] });
+check('复扫去重: 正常合并保留', aliasMergeOk.candidates.length, 1);
+check('复扫去重: 正常合并零跳过', aliasMergeOk.excludedCount, 0);
+// 群聊成员排除（纯函数层）：成员与其别名被排除，非成员说话人保留
+const groupExclude = F.mergeNpcCandidates([
+  { name: '林澈', aliases: [], score: 5, sources: ['chat'] },
+  { name: '沈砚', aliases: ['砚哥'], score: 5, sources: ['worldbook'] },
+  { name: '砚哥', aliases: [], score: 4, sources: ['chat'] },
+  { name: '阿棠', aliases: [], score: 4, sources: ['chat'] },
+  { name: '徐渭', aliases: [], score: 4, sources: ['chat'] },
+], { excludeNames: ['林澈', '沈砚'] });
+check('群成员排除: 只剩非成员', groupExclude.candidates.map((c) => c.name).sort(), ['徐渭', '阿棠']);
+check('群成员排除: 按人头计数', groupExclude.excludedCount, 2);
+
 /* ---------- 审查回归（NPC 扫描误报） ---------- */
 // 句号后面紧跟的代词台词：「他说：“”」不是人名。单字动词前的单字代词要剥掉，
 // 否则整个「他说」会被当成 NPC，还因为算作发言人而被自动勾选
