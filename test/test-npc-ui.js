@@ -406,6 +406,39 @@ await flush();
 const wbNames = mask2.querySelectorAll('.rpt-check-item').map((it) => it.querySelector('.rpt-check-name').textContent);
 check('旧页签: 已导入 NPC 不重复', wbNames.some((n) => n === 'NPC-徐渭' || n === '柳娘'), false);
 check('旧页签: 地点条目仍在', wbNames.includes('青云城'), true);
+
+// 群聊场景（v1.3.3 回归）：当前角色名为空时，群成员靠 SillyTavern.getContext 排除
+const cancelBtn = mask2.querySelectorAll('.rpt-btn').find((b) => b.textContent === '取消');
+fire(cancelBtn, 'click');
+await flush();
+check('群聊: 弹窗已关闭', doc.querySelector('.rpt-modal-mask'), null);
+TavernHelper.getCurrentCharacterName = () => '';
+sandbox.SillyTavern = {
+getContext: () => ({
+groupId: 'g1',
+groups: [{ id: 'g1', members: ['林澈.png', '沈砚.png']}],
+characters: [
+{ avatar: '林澈.png', name: '林澈'},
+{ avatar: '沈砚.png', name: '沈砚'},
+],
+}),
+};
+chat.splice(0, chat.length,
+{ message_id: 0, name: '沈砚', role: 'assistant', message: '沈砚：“我先到了。”'},
+{ message_id: 1, name: '林澈', role: 'assistant', message: '林澈：“走吧。”'},
+{ message_id: 2, name: '阿宁', role: 'user', message: '徐渭：“好。”'},
+{ message_id: 3, name: '沈砚', role: 'assistant', message: '阿棠：“买花吗？”'},
+{ message_id: 4, name: '林澈', role: 'assistant', message: '柳娘：“客官里边请。”'},
+);
+fire(importBtn, 'click');
+await flush();
+const mask3 = doc.querySelector('.rpt-modal-mask');
+const items3 = mask3.querySelectorAll('.rpt-check-item');
+const names3 = items3.map((it) => it.querySelector('.rpt-check-name').textContent);
+check('群聊: 成员林澈被排除', names3.some((n) => n.startsWith('林澈')), false);
+check('群聊: 成员沈砚被排除', names3.some((n) => n.startsWith('沈砚')), false);
+check('群聊: 非成员阿棠保留', names3.some((n) => n.startsWith('阿棠')), true);
+check('群聊: 只剩阿棠与杜衡', items3.length, 2);
 }
 
 /* ---------- 以下场景各起一个全新的假酒馆，互不串数据 ---------- */

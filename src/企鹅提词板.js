@@ -21,7 +21,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.3.2';
+  const SCRIPT_VERSION = '1.3.3';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -562,7 +562,7 @@
 
   /**
    * 合并多来源 NPC 候选：按名字或别名重叠去重，来源与出现证据叠加。
-   * 已在池里有同名条目的、以及排除名单里的（主角色/人设）直接滤掉并计数。
+   * 已在池里有同名条目的、以及排除名单里的（主角色/人设/群成员）直接滤掉并计数。
    * @returns {{candidates: object[], excludedCount: number}}
    */
   function mergeNpcCandidates(candidates, options) {
@@ -571,18 +571,54 @@
     const existing = new Set((opts.existingTitles || []).map(normalizeNpcName).filter(Boolean));
     const byTerm = new Map();
     const merged = [];
-    const excludedNames = new Set();
 
+    const list = [];
     for (const raw of Array.isArray(candidates) ? candidates : []) {
       if (!raw) continue;
       const name = normalizeNpcName(raw.name);
       if (!name) continue;
       const aliases = (raw.aliases || []).map(normalizeNpcName).filter((a) => a && a !== name);
-      // 名字或别名命中排除名单（主角色/人设）或已有条目都跳过；计数按人头去重
-      if (exclude.has(name) || existing.has(name) || aliases.some((a) => exclude.has(a) || existing.has(a))) {
-        excludedNames.add(name);
-        continue;
-      }
+      list.push({ raw, name, aliases });
+    }
+
+    // 预扫描出「整个人都排除」的名单：名字或别名命中排除名单（主角色/人设/群成员）
+    // 或已有条目的候选，其名字与全部别名都进 banned——否则已导入「老周」后，
+    // 聊天里以别名「掌柜」出现的同一人会漏过排除、复扫时以独立候选重现。
+    // 别名链可能隔一层才命中，迭代到不再新增为止（与候选顺序无关）。
+    const banned = new Set([...exclude, ...existing]);
+    const bannedFlag = list.map(() => false);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      list.forEach((c, i) => {
+        if (bannedFlag[i]) return;
+        if (banned.has(c.name) || c.aliases.some((a) => banned.has(a))) {
+          bannedFlag[i] = true;
+          banned.add(c.name);
+          for (const a of c.aliases) banned.add(a);
+          changed = true;
+        }
+      });
+    }
+    // 跳过计数按人头去重：被排除候选之间靠名字/别名连通的算同一个人
+    const parent = new Map();
+    const findRoot = (x) => {
+      let r = x;
+      while (parent.get(r) !== r) r = parent.get(r);
+      return r;
+    };
+    list.forEach((c, i) => {
+      if (!bannedFlag[i]) return;
+      const terms = [c.name, ...c.aliases];
+      for (const t of terms) if (!parent.has(t)) parent.set(t, t);
+      for (let k = 1; k < terms.length; k++) parent.set(findRoot(terms[k]), findRoot(terms[0]));
+    });
+    const excludedRoots = new Set();
+    list.forEach((c, i) => { if (bannedFlag[i]) excludedRoots.add(findRoot(c.name)); });
+
+    for (let ci = 0; ci < list.length; ci++) {
+      if (bannedFlag[ci]) continue;
+      const { raw, name, aliases } = list[ci];
 
       let target = null;
       for (const term of [name, ...aliases]) {
@@ -628,7 +664,7 @@
     }
 
     merged.sort((a, b) => b.score - a.score || b.count - a.count || a.name.localeCompare(b.name, 'zh'));
-    return { candidates: merged, excludedCount: excludedNames.size };
+    return { candidates: merged, excludedCount: excludedRoots.size };
   }
 
   /** NPC 候选导入成条目时自动填的描述（只给用户看，不注入） */
@@ -2447,7 +2483,7 @@
         let wbCount = 0;
         let chatCount = 0;
 
-        // 主角色与用户人设不是 NPC，扫描前先排除
+        // 主角色、用户人设与群成员不是 NPC，扫描前先排除
         const excludeNames = [];
         try {
           const fn = G('getCurrentCharacterName');
@@ -2457,6 +2493,8 @@
           const fn = G('getCurrentPersonaName');
           if (fn) { const n = await callApi(fn); if (n) excludeNames.push(n); }
         } catch (e) { log('读取当前人设名失败，NPC 扫描未排除人设'); }
+        // 群聊时当前角色名为空，群成员本就是可发言角色，单独排除
+        for (const n of getGroupMemberNames()) excludeNames.push(n);
 
         /* 来源一：世界书（角色卡绑定 + 聊天世界书，可选全局） */
         if (tgWorldbook.input.checked) {
@@ -3346,6 +3384,36 @@
       if (fn) return fn() || '';
     } catch (e) { /* ignore */ }
     return '';
+  }
+
+  /**
+   * 群聊成员名。酒馆助手没有群成员接口，改读宿主的 SillyTavern.getContext()：
+   * groupId 非空时按 group.members（角色 avatar 文件名）映射回角色名。
+   * 任何一步对不上都返回空数组——排除名单少几个名字只是候选多几个，
+   * 绝不能让 NPC 扫描因为这里抛错而中断。
+   */
+  function getGroupMemberNames() {
+    try {
+      const st = host.SillyTavern;
+      if (!st || typeof st.getContext !== 'function') return [];
+      const ctx = st.getContext();
+      if (!ctx || !ctx.groupId || !Array.isArray(ctx.groups) || !Array.isArray(ctx.characters)) return [];
+      const group = ctx.groups.find((g) => g && String(g.id) === String(ctx.groupId));
+      if (!group || !Array.isArray(group.members)) return [];
+      const byAvatar = new Map();
+      for (const c of ctx.characters) {
+        if (c && c.avatar && c.name) byAvatar.set(String(c.avatar), String(c.name));
+      }
+      const names = [];
+      for (const m of group.members) {
+        const n = byAvatar.get(String(m));
+        if (n && !names.includes(n)) names.push(n);
+      }
+      return names;
+    } catch (e) {
+      log('读取群聊成员失败，NPC 扫描未排除群成员');
+      return [];
+    }
   }
 
   function downloadJson(payload, which, count) {
