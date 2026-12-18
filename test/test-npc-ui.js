@@ -841,6 +841,125 @@ fire(btnByText(mask, '取消'), 'click');
 await flush();
 }
 
+/* ---------- v1.4.1：快捷键连发/备份排队取消/prerestore 失败再确认/备份补跑 ---------- */
+
+async function v141Scenario() {
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: {}, entries: [
+{ id: 'a', title: '甲', desc: '', content: '甲：“|”' },
+{ id: 'b', title: '乙', desc: '', content: '乙：“|”' },
+]}};
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {}}};
+const { doc, panel } = await bootPanel();
+const ta = doc.createElement('textarea');
+ta.id = 'send_textarea'; ta.value = ''; ta.selectionStart = 0; ta.selectionEnd = 0;
+ta.dispatchEvent = () => true;
+ta.setSelectionRange = (s2, e2) => { ta.selection = [s2, e2]; };
+doc.body.appendChild(ta);
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+const titles = () => panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent);
+const itemOf = (title) => panel.querySelectorAll('.rpt-item').find((it) => it.querySelector('.rpt-item-title').textContent.startsWith(title));
+
+// 按住 Alt+P 连发：repeat 事件不开关面板
+fire(doc.body, 'keydown', { key: 'p', altKey: true, repeat: true });
+check('v141: Alt+P 连发不关面板', panel.classList.contains('rpt-hidden'), false);
+// 按住 Enter 连发：只注入一次
+const search = panel.querySelector('.rpt-search');
+fire(search, 'keydown', { key: 'Enter' });
+await flush();
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+await flush();
+fire(search, 'keydown', { key: 'Enter', repeat: true });
+await flush();
+check('v141: Enter 连发不重复注入', tables.global['企鹅提词板'].entries.find((e) => e.title === '甲').useCount, 1);
+
+// 先等上一场景/注入排队的自动备份都跑完，清空记录再测排队取消
+await tick(1700);
+uploadLog.length = 0;
+// 置顶排队自动备份 → 设置里关掉自动备份 → 排队的备份不应再执行
+fire(itemOf('乙').querySelector('[data-act="pin"]'), 'click');
+await flush();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+const boxes = modalOf(doc).querySelectorAll('input').filter((i) => i.attrs.type === 'checkbox');
+boxes[2].checked = false;   // 自动备份开关
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+await tick(1700);
+check('v141: 关掉自动备份后排队备份不执行', uploadLog.length, 0);
+
+// prerestore 另存失败：必须再确认，取消则不恢复
+tavernFiles['penguin-cue-card-backup.json'] = JSON.stringify({
+__企鹅提词板__: true, __企鹅提词板备份__: true, version: 1,
+global: [{ id: 'c', title: '丙', desc: '', content: '丙：“|”' }], card: [],
+});
+const origUpload = TavernHelper.uploadTavernFile;
+TavernHelper.uploadTavernFile = async (filename, base64) => {
+if (filename.includes('prerestore')) throw new Error('disk full');
+return origUpload(filename, base64);
+};
+try {
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '从备份恢复…'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '确认恢复'), 'click');
+await flush();
+check('v141: prerestore 失败弹再确认', modalOf(doc).querySelector('h3').textContent, '另存当前数据失败');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+check('v141: 取消后条目不变', titles(), ['乙', '甲']);
+} finally {
+TavernHelper.uploadTavernFile = origUpload;
+}
+
+// 备份进行中又有变更：结束后补跑一次，最新状态不漏备
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+const boxes2 = modalOf(doc).querySelectorAll('input').filter((i) => i.attrs.type === 'checkbox');
+boxes2[2].checked = true;
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+uploadLog.length = 0;
+let releaseUpload = null;
+let firstUpload = true;
+TavernHelper.uploadTavernFile = (filename, base64) => {
+const finish = (resolve) => {
+const text = Buffer.from(base64, 'base64').toString('utf8');
+tavernFiles[filename] = text;
+uploadLog.push({ filename, text });
+resolve(filename);
+};
+if (!firstUpload) return new Promise((resolve) => finish(resolve));
+firstUpload = false;
+return new Promise((resolve) => { releaseUpload = () => finish(resolve); });
+};
+try {
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+// 备份还没完成时取消置顶乙（触发防抖自动备份排队）
+fire(itemOf('乙').querySelector('[data-act="pin"]'), 'click');
+await flush();
+await tick(1700);   // 防抖到期但备份还在进行中 → 记 pending
+releaseUpload();
+await flush();
+await tick(1700);   // 补跑的防抖到期
+check('v141: 备份进行中的变更会补跑', uploadLog.length >= 2, true);
+const lastBackup = JSON.parse(uploadLog[uploadLog.length - 1].text);
+check('v141: 补跑备份是最新状态', lastBackup.global.find((e) => e.title === '乙').pinned, false);
+} finally {
+TavernHelper.uploadTavernFile = origUpload;
+}
+}
+
+
 /* ---------- 低版本环境：拒绝启动 ---------- */
 
 async function lowVersionScenario() {
@@ -880,6 +999,7 @@ main()
 .then(importJsonScenario)
 .then(legacyKeyScenario)
 .then(v140Scenario)
+.then(v141Scenario)
 .then(lowVersionScenario)
 .then(report)
 .catch((e) => {

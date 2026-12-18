@@ -26,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.0';
+  const SCRIPT_VERSION = '1.4.1';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -198,11 +198,13 @@
       title: typeof r.title === 'string' ? r.title : '',
       desc: typeof r.desc === 'string' ? r.desc : '',
       content: typeof r.content === 'string' ? r.content : '',
-      useCount: Number.isFinite(r.useCount) ? r.useCount : 0,
-      lastUsedAt: Number.isFinite(r.lastUsedAt) ? r.lastUsedAt : 0,
-      // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组
+      // 脏数据兜底：负数/小数次数、未来到离谱的时间戳都会让排序失真，一律夹回合理范围
+      useCount: Number.isFinite(r.useCount) ? Math.max(0, Math.floor(r.useCount)) : 0,
+      lastUsedAt: Number.isFinite(r.lastUsedAt) && r.lastUsedAt > 0 && r.lastUsedAt <= now + 86400000
+        ? r.lastUsedAt : 0,
+      // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组；分组名截到 30 字防 chips 撑爆面板
       pinned: r.pinned === true,
-      group: typeof r.group === 'string' ? r.group.trim() : '',
+      group: typeof r.group === 'string' ? r.group.trim().slice(0, 30) : '',
       createdAt: Number.isFinite(r.createdAt) ? r.createdAt : now,
       updatedAt: Number.isFinite(r.updatedAt) ? r.updatedAt : now,
       source: r.source && typeof r.source === 'object' ? r.source : null,
@@ -279,33 +281,49 @@
     const src = String(text == null ? '' : text);
     const map = names || {};
     const missing = [];
-    let out = '';
-    let cur = Number.isFinite(cursor) ? cursor : src.length;
-    let last = 0;
+    // 先切成「字面段 / 占位符段」再拼：光标位置只跟原坐标比，
+    // 避免多个占位符时前一个的展开位移污染后一个的判断（v1.4.0 的 bug）
+    const segs = [];
     const re = /\{\{\s*(char|user)\s*\}\}/gi;
+    let last = 0;
     let m;
     while ((m = re.exec(src))) {
+      if (m.index > last) segs.push({ start: last, end: m.index, text: src.slice(last, m.index), rep: false });
       const key = m[1].toLowerCase();
       const value = typeof map[key] === 'string' && map[key] ? map[key] : null;
-      out += src.slice(last, m.index);
-      if (value == null) {
-        if (!missing.includes(key)) missing.push(key);
-        out += m[0];
-      } else {
-        if (cur > m.index && cur < m.index + m[0].length) {
-          // 光标在占位符内部：先记下「替换文本末尾」这个位置
-          cur = out.length + value.length;
-        } else if (cur >= m.index + m[0].length) {
-          cur += value.length - m[0].length;
-        }
-        out += value;
-      }
+      if (value == null && !missing.includes(key)) missing.push(key);
+      segs.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        text: value == null ? m[0] : value,
+        rep: value != null,
+      });
       last = m.index + m[0].length;
     }
-    out += src.slice(last);
-    if (cur < 0) cur = 0;
-    if (cur > out.length) cur = out.length;
+    if (last < src.length) segs.push({ start: last, end: src.length, text: src.slice(last), rep: false });
+
+    const srcCursor = Number.isFinite(cursor) ? Math.min(Math.max(cursor, 0), src.length) : src.length;
+    let out = '';
+    let cur = null;
+    for (const seg of segs) {
+      if (cur == null && srcCursor >= seg.start && srcCursor <= seg.end) {
+        if (seg.rep && srcCursor > seg.start) cur = out.length + seg.text.length;
+        else cur = out.length + (seg.rep ? 0 : srcCursor - seg.start);
+      }
+      out += seg.text;
+    }
+    if (cur == null) cur = out.length;
     return { text: out, cursor: cur, missing };
+  }
+
+  /** 截断字符串但不切坏代理对（emoji 被切一半会变成乱码发给模型） */
+  function sliceSafe(str, max) {
+    const s = String(str == null ? '' : str);
+    if (s.length <= max) return s;
+    let end = max;
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    return s.slice(0, end);
   }
 
   /**
@@ -317,12 +335,16 @@
   function parseAiNpcNames(text) {
     const src = String(text == null ? '' : text);
     let items = null;
-    const bracket = src.match(/\[[\s\S]*\]/);
-    if (bracket) {
+    // 逐个尝试每个 [...] 段（非贪婪）：解释文字里再出现方括号时，
+    // 贪婪匹配会把整段吞掉导致解析失败、名字全丢（v1.4.0 的 bug）
+    const bracketRe = /\[[\s\S]*?\]/g;
+    let bracket;
+    while (!items && (bracket = bracketRe.exec(src))) {
       try {
-        const parsed = JSON.parse(bracket[0]);
-        if (Array.isArray(parsed)) items = parsed;
-      } catch (e) { /* 落到逐行拆分 */ }
+        // 容忍尾随逗号 ["徐渭",]
+        const parsed = JSON.parse(bracket[0].replace(/,\s*\]$/, ']'));
+        if (Array.isArray(parsed) && parsed.length) items = parsed;
+      } catch (e) { /* 试下一个方括号段 */ }
     }
     if (!items) {
       items = src.split(/[\n,，、;；]+/)
@@ -331,7 +353,9 @@
     }
     const out = [];
     const seen = new Set();
-    for (const raw of items) {
+    for (let raw of items) {
+      // 模型可能返回对象数组 [{"name":"徐渭"}]，取 name/title 字段
+      if (raw && typeof raw === 'object') raw = raw.name || raw.title || '';
       if (typeof raw !== 'string') continue;
       const name = normalizeNpcName(raw);
       if (!name || seen.has(name)) continue;
@@ -346,6 +370,7 @@
   /** 快捷键设置值与键盘事件是否匹配（组合键精确匹配，避免误触） */
   function matchHotkey(event, setting) {
     if (!event || !setting || setting === 'off') return false;
+    if (event.repeat) return false;   // 按住不放的连发不算多次按键，免得面板开开关关闪烁
     const key = String(event.key == null ? '' : event.key).toLowerCase();
     const alt = !!event.altKey;
     const ctrl = !!event.ctrlKey;
@@ -369,7 +394,11 @@
         if (lo >= 0xdc00 && lo <= 0xdfff) {
           code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
           i++;
+        } else {
+          code = 0xfffd;   // 落单代理：按 U+FFFD 编码，不能写出非法 UTF-8
         }
+      } else if (code >= 0xd800 && code <= 0xdfff) {
+        code = 0xfffd;
       }
       if (code < 0x80) bytes.push(code);
       else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
@@ -417,21 +446,27 @@
 
   /** 校验并规整一份备份 JSON；不是提词板备份就返回 null */
   function parseBackupPayload(data) {
-    if (!data || typeof data !== 'object') return null;
+    const isPlainObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    if (!isPlainObject(data)) return null;
     if (!data.__企鹅提词板备份__ && !data.__企鹅提词板__) return null;
     if (!Array.isArray(data.global) && !Array.isArray(data.card)) return null;
+    // importedWorldbookEntries 缺失/类型不对时返回 null 表示「别动现有记录」：
+    // 普通导出 JSON 没有这个字段，恢复时若当成空对象会把世界书导入记录清掉
+    const imported = isPlainObject(data.importedWorldbookEntries)
+      ? {
+        global: isPlainObject(data.importedWorldbookEntries.global)
+          ? data.importedWorldbookEntries.global : null,
+        card: isPlainObject(data.importedWorldbookEntries.card)
+          ? data.importedWorldbookEntries.card : null,
+      }
+      : null;
     return {
       backedUpAt: typeof data.backedUpAt === 'string' ? data.backedUpAt : '',
       cardName: typeof data.cardName === 'string' ? data.cardName : '',
       global: Array.isArray(data.global) ? data.global.map(normalizeEntry) : null,
       card: Array.isArray(data.card) ? data.card.map(normalizeEntry) : null,
-      importedWorldbookEntries: {
-        global: (data.importedWorldbookEntries && typeof data.importedWorldbookEntries.global === 'object'
-          && data.importedWorldbookEntries.global) || {},
-        card: (data.importedWorldbookEntries && typeof data.importedWorldbookEntries.card === 'object'
-          && data.importedWorldbookEntries.card) || {},
-      },
-      settings: (data.settings && typeof data.settings === 'object') ? data.settings : null,
+      importedWorldbookEntries: imported,
+      settings: isPlainObject(data.settings) ? data.settings : null,
     };
   }
 
@@ -979,8 +1014,18 @@
     s.showFloatingBall = s.showFloatingBall !== false;
     s.autoBackup = s.autoBackup !== false;
     s.aiNpcExtract = s.aiNpcExtract === true;
-    if (typeof s.backupFileName !== 'string') s.backupFileName = '';
-    if (!Number.isFinite(s.lastBackupAt)) s.lastBackupAt = 0;
+    // 备份文件名会拿去读/删酒馆 files：只接受不带路径的 .json 文件名，
+    // 防备份文件里夹带 ../ 之类路径删到别的存档文件
+    if (typeof s.backupFileName !== 'string'
+      || /[/\\]/.test(s.backupFileName)
+      || (s.backupFileName && !/\.json$/i.test(s.backupFileName))) {
+      s.backupFileName = '';
+    }
+    if (!Number.isFinite(s.lastBackupAt) || s.lastBackupAt < 0) s.lastBackupAt = 0;
+    for (const k of ['ballPosition', 'panelPosition']) {
+      const p = s[k];
+      if (!p || typeof p !== 'object' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) s[k] = null;
+    }
     return s;
   }
 
@@ -1449,10 +1494,19 @@
     );
     if (!ok) return;
 
-    entry.useCount = (entry.useCount || 0) + 1;
+    const prevUseCount = entry.useCount || 0;
+    const prevLastUsedAt = entry.lastUsedAt || 0;
+    entry.useCount = prevUseCount + 1;
     entry.lastUsedAt = Date.now();
-    saveStore(state.pool);
-    scheduleAutoBackup();
+    // 保存失败就把计数还原，免得内存里是新值、磁盘上是旧值，
+    // 还被自动备份把没落盘的计数备走
+    saveStore(state.pool).then((saved) => {
+      if (saved) scheduleAutoBackup();
+      else {
+        entry.useCount = prevUseCount;
+        entry.lastUsedAt = prevLastUsedAt;
+      }
+    });
     clearUndoBar();
 
     log(`注入「${entry.title || '（无标题）'}」：模式=${mode}，光标=${expanded.cursor}，内容=${JSON.stringify(expanded.text)}`);
@@ -2169,7 +2223,7 @@
     }
     row.classList.remove('rpt-collapsed');
     row.textContent = '';
-    const countOf = (g) => entries.filter((e) => (e.group || '') === g).length;
+    const countOf = (g) => entries.filter((e) => (typeof e.group === 'string' ? e.group.trim() : '') === g).length;
     const mkChip = (label, value) => {
       const chip = el('button', {
         class: `rpt-chip${state.groupFilter === value ? ' rpt-active' : ''}`,
@@ -2677,6 +2731,7 @@
     const groupInput = el('input', {
       class: 'rpt-input', type: 'text', placeholder: '例如：NPC、常用格式（留空 = 未分组）',
       value: editing ? (editing.group || '') : (state.groupFilter || ''),
+      maxlength: '30',
       list: 'rpt-group-suggestions',
     });
     const groupList = el('datalist', { id: 'rpt-group-suggestions' },
@@ -3181,7 +3236,7 @@
             if (fnChar) {
               const ch = await callApi(fnChar, 'current');
               const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
-              if (greetings.length) parts.push(`【开场白】\n${String(greetings[0] || '').slice(0, 2000)}`);
+              if (greetings.length) parts.push(`【开场白】\n${sliceSafe(greetings[0] || '', 2000)}`);
             }
           } catch (e) { log('AI 提取读取开场白失败，跳过这部分'); }
           try {
@@ -3193,13 +3248,13 @@
                 const from = Math.max(0, last - 29);
                 const msgs = await callApi(fnMsgs, `${from}-${last}`, { hide_state: 'all', include_swipes: false });
                 const lines = (Array.isArray(msgs) ? msgs : [])
-                  .map((m) => `${m && m.name ? m.name : ''}：${String(m && m.message ? m.message : '').slice(0, 300)}`);
+                  .map((m) => `${m && m.name ? m.name : ''}：${sliceSafe(m && m.message ? m.message : '', 300)}`);
                 if (lines.length) parts.push(`【近期聊天】\n${lines.join('\n')}`);
               }
             }
           } catch (e) { log('AI 提取读取聊天记录失败，跳过这部分'); }
 
-          const excerpt = parts.join('\n\n').slice(0, 6000);
+          const excerpt = sliceSafe(parts.join('\n\n'), 6000);
           if (!excerpt.trim()) {
             toast('没有可提取的文本（开场白与聊天记录都读不到）', 'warning');
             hint.textContent = 'AI 提取没有可用文本。';
@@ -3741,6 +3796,8 @@
   const BACKUP_PRERESTORE_FILENAME = 'penguin-cue-card-backup-prerestore.json';
   let backupTimer = null;
   let backupInFlight = false;
+  let backupPending = false;    // 备份进行中又有变更：结束后补跑一次，别让最新状态漏备
+  let backupSuppressed = false; // 恢复进行中：不让中间态自动备份覆盖掉好备份
 
   const backupAvailable = () => !!(G('uploadTavernFile') && G('getTavernFile'));
 
@@ -3758,7 +3815,12 @@
 
   /** 条目/设置变更后防抖安排一次自动备份 */
   function scheduleAutoBackup() {
-    if (!settings.autoBackup || !backupAvailable()) return;
+    if (!settings.autoBackup || !backupAvailable() || backupSuppressed) {
+      // 开关已关/恢复中：把之前排队的也一并取消，关了就是关了
+      clearTimeout(backupTimer);
+      backupTimer = null;
+      return;
+    }
     clearTimeout(backupTimer);
     backupTimer = setTimeout(() => { void doBackup({ silent: true }); }, 1500);
   }
@@ -3769,12 +3831,17 @@
    */
   async function doBackup(opts = {}) {
     const silent = !!opts.silent;
+    // 自动备份在真正执行前再查一次开关：排队期间用户可能已经关掉了
+    if (silent && (!settings.autoBackup || backupSuppressed)) return false;
     const fnUpload = G('uploadTavernFile');
     if (!fnUpload) {
       if (!silent) toast('自动备份需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
       return false;
     }
-    if (backupInFlight) return false;
+    if (backupInFlight) {
+      backupPending = true;
+      return false;
+    }
     backupInFlight = true;
     try {
       const payload = currentBackupPayload();
@@ -3803,6 +3870,10 @@
       return false;
     } finally {
       backupInFlight = false;
+      if (backupPending) {
+        backupPending = false;
+        scheduleAutoBackup();
+      }
     }
   }
 
@@ -3838,18 +3909,23 @@
       ? '本卡池：备份时没有打开角色卡，不恢复'
       : `本卡池 ${backup.card.length} 条${backup.cardName ? `（来自「${backup.cardName}」）` : ''}`
         + (cardStore ? '，将替换当前卡的本卡池' : '，但当前没有打开角色卡，将跳过');
+    const globalLine = backup.global == null
+      ? '通用池：备份里没有，不恢复'
+      : `通用池 ${backup.global.length} 条，将整池替换当前通用池`;
     const ok = await askConfirm('从备份恢复', [
       `备份时间：${when}`,
       el('br'),
-      `通用池 ${backup.global ? backup.global.length : 0} 条，将整池替换当前通用池。`,
+      globalLine + '。',
       el('br'),
       cardLine + '。',
       el('br'),
-      '设置也会恢复为备份时的样子。恢复前会把当前数据另存为 prerestore 备份文件。',
+      backup.settings ? '设置也会恢复为备份时的样子。' : '备份里没有设置，不恢复设置。',
+      '恢复前会把当前数据另存为 prerestore 备份文件。',
     ], { danger: true, okText: '确认恢复' });
     if (!ok) return;
 
-    // 恢复前另存当前数据（失败只记日志，不拦恢复——用户已经确认过了）
+    // 恢复前另存当前数据。另存失败意味着恢复错了找不回来，必须再确认一次，
+    // 不能只记日志就继续（v1.4.0 的问题）
     try {
       const fnUpload = G('uploadTavernFile');
       if (fnUpload) {
@@ -3859,28 +3935,50 @@
       }
     } catch (e) {
       logError('恢复前另存当前数据失败', e);
+      const goOn = await askConfirm('另存当前数据失败', [
+        '恢复前另存当前数据失败，继续恢复的话，当前数据将无法找回。',
+        el('br'),
+        '确定还要继续恢复吗？',
+      ], { danger: true, okText: '仍要恢复' });
+      if (!goOn) return;
     }
 
-    if (backup.global) {
-      const res = await mutateStore('global', (live) => {
-        live.entries = backup.global;
-        live.importedWorldbookEntries = backup.importedWorldbookEntries.global || {};
-      });
-      if (!res.ok) { toast('恢复通用池失败，已中止', 'error'); return; }
-    }
-    if (backup.card && cardStore) {
-      const res = await mutateStore('card', (live) => {
-        live.entries = backup.card;
-        live.importedWorldbookEntries = backup.importedWorldbookEntries.card || {};
-      });
-      if (!res.ok) { toast('恢复本卡池失败（通用池已恢复）', 'error'); return; }
-    }
-    if (backup.settings) {
-      const keepFileName = settings.backupFileName;
-      settings = sanitizeSettings(backup.settings);
-      settings.backupFileName = keepFileName || settings.backupFileName;
-      await saveStore('global');
-      buildBall();
+    // 恢复期间抑制自动备份，免得半恢复的中间态把好备份覆盖掉
+    backupSuppressed = true;
+    clearTimeout(backupTimer);
+    backupTimer = null;
+    try {
+      if (backup.global) {
+        const res = await mutateStore('global', (live) => {
+          live.entries = backup.global;
+          if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.global) {
+            live.importedWorldbookEntries = backup.importedWorldbookEntries.global;
+          }
+        });
+        if (!res.ok) { toast('恢复通用池失败，已中止', 'error'); return; }
+      }
+      if (backup.card && cardStore) {
+        const res = await mutateStore('card', (live) => {
+          live.entries = backup.card;
+          if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.card) {
+            live.importedWorldbookEntries = backup.importedWorldbookEntries.card;
+          }
+        });
+        if (!res.ok) { toast('恢复本卡池失败（通用池已恢复）', 'error'); return; }
+      }
+      if (backup.settings) {
+        const keepFileName = settings.backupFileName;
+        const keepLastBackupAt = settings.lastBackupAt;
+        settings = sanitizeSettings(backup.settings);
+        settings.backupFileName = keepFileName || settings.backupFileName;
+        settings.lastBackupAt = Math.max(keepLastBackupAt || 0, settings.lastBackupAt || 0);
+        await saveStore('global');
+        buildBall();
+        const panel = doc.getElementById(PANEL_ID);
+        if (panel) applyTheme(panel);
+      }
+    } finally {
+      backupSuppressed = false;
     }
     state.groupFilter = null;
     state.selectedId = null;
@@ -3888,6 +3986,7 @@
     setStatus('已从备份恢复');
     toast('已从备份恢复', 'success');
     log(`已从备份恢复（备份时间 ${when}）`);
+    scheduleAutoBackup();
   }
 
   /* ==================== 设置 ==================== */
@@ -4672,6 +4771,7 @@
           }
         });
       } else if (e.key === 'Enter') {
+        if (e.repeat) return;   // 按住回车连发不能连注入多次
         // 搜索框里回车注入选中条目；按钮上回车保持按钮自身行为
         const tag = e.target.tagName;
         if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') return;
@@ -4804,6 +4904,10 @@
 
   function uninstall() {
     // eventOn 注册的监听会随脚本关闭自动卸载，这里清理自己注入的 DOM 与页面监听
+    clearTimeout(backupTimer);
+    backupTimer = null;
+    backupPending = false;
+    clearUndoBar();
     clearBallListeners();
     clearPageListeners();
     // 实例令牌已被更新的版本接管时不要动 DOM——那已经是别人的界面了。

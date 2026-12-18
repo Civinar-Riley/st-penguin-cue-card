@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, esc, clamp, LIBRARY };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, esc, clamp, LIBRARY };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -482,6 +482,37 @@ check('备份: 新字段往返保留', [parsedBackup.global[0].group, parsedBack
 check('备份: 设置往返保留', parsedBackup.settings.sortMode, 'recent');
 check('备份: 非提词板 JSON 拒绝', F.parseBackupPayload({ foo: 'bar' }), null);
 check('备份: 无卡时 card 为 null', F.buildBackupPayload({ globalEntries: [], cardEntries: null }).card, null);
+
+/* ---------- v1.4.1：bug 修复回归 ---------- */
+// 多占位符：前一个展开的位移不能污染后一个的光标判断
+check('占位符: 双占位符光标在末尾',
+  F.expandPlaceholders('{{char}}和{{user}}说话', 19, { char: '徐', user: '阿宁宁宁' }),
+  { text: '徐和阿宁宁宁说话', cursor: 8, missing: [] });
+check('占位符: 双占位符光标在第二个内部',
+  F.expandPlaceholders('{{char}}和{{user}}说话', 12, { char: '徐', user: '阿宁宁宁' }).cursor, 6);
+check('占位符: 双占位符光标在两者之间',
+  F.expandPlaceholders('{{char}}和{{user}}说话', 9, { char: '徐', user: '阿宁宁宁' }).cursor, 2);
+check('占位符: 名字含 $ 特殊字符不被替换语义吞掉',
+  F.expandPlaceholders('{{char}}：“|”'.replace('|', ''), 11, { char: "A$&B$'C" }).text,
+  "A$&B$'C：“”");
+check('占位符: 未闭合不展开',
+  F.expandPlaceholders('{{char}：“”', 9, { char: '徐渭' }).text, '{{char}：“”');
+check('截断: 不切坏代理对', F.sliceSafe('甲🐧乙', 2), '甲');
+check('截断: 正常截断', F.sliceSafe('甲乙丙', 2), '甲乙');
+check('AI解析: 对象数组取 name', F.parseAiNpcNames('[{"name":"徐渭"},{"name":"沈砚"}]'), ['徐渭', '沈砚']);
+check('AI解析: 解释里再有方括号不吞结果', F.parseAiNpcNames('结果：["徐渭"] （共1人）[注]'), ['徐渭']);
+check('AI解析: 尾随逗号容忍', F.parseAiNpcNames('["徐渭","沈砚",]'), ['徐渭', '沈砚']);
+check('快捷键: 按住连发不命中', F.matchHotkey({ key: 'p', altKey: true, repeat: true }, 'alt+p'), false);
+check('base64: 落单代理按 U+FFFD 编码',
+  F.utf8ToBase64('a\ud800b'), Buffer.from('a\ufffdb', 'utf8').toString('base64'));
+check('兼容: 负数次数夹回 0', F.normalizeEntry({ useCount: -5 }).useCount, 0);
+check('兼容: 离谱时间戳清零', F.normalizeEntry({ lastUsedAt: 1e20 }).lastUsedAt, 0);
+check('兼容: 超长分组名截断', F.normalizeEntry({ group: '组'.repeat(80) }).group.length, 30);
+check('备份: 普通导出 JSON 无导入记录时返回 null 不清记录',
+  F.parseBackupPayload({ __企鹅提词板__: true, global: [], card: [] }).importedWorldbookEntries, null);
+check('备份: settings 是数组时拒绝', F.parseBackupPayload({ __企鹅提词板备份__: true, global: [], settings: [1] }).settings, null);
+check('备份: 导入记录是数组时按缺失处理',
+  F.parseBackupPayload({ __企鹅提词板备份__: true, global: [], importedWorldbookEntries: { global: [], card: {} } }).importedWorldbookEntries.global, null);
 
 /* ---------- 汇总 ---------- */
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
