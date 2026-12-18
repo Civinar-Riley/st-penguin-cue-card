@@ -1,10 +1,13 @@
 {
-  "name": "role-prompter",
-  "version": "1.4.1",
+  "name": "st-penguin-cue-card",
+  "version": "1.4.3",
   "private": true,
+  "engines": {
+    "node": ">=18"
+  },
   "description": "企鹅提词板：SillyTavern 悬浮面板，点条目把角色名/台词格式注入输入框并定位光标",
   "scripts": {
-    "test": "node test/test-parser.js && node test/test-inject.js && node test/test-modal.js && node test/test-css.js && node test/test-npc-ui.js",
+    "test": "node test/test-parser.js && node test/test-inject.js && node test/test-modal.js && node test/test-css.js && node test/test-npc-ui.js && node test/test-build.js",
     "build": "node build.js",
     "check": "node --check src/企鹅提词板.js"
   },

@@ -43,6 +43,9 @@ function makeTextarea(value) {
     selectionStart: (value || '').length,
     selectionEnd: (value || '').length,
     focused: false,
+    isConnected: true,
+    offsetParent: {},
+    getClientRects() { return [{ width: 100, height: 20 }]; },
     selection: null,
     events: [],
     dispatchEvent(e) {
@@ -67,6 +70,11 @@ function makeEnv({ textarea, selectorMiss = false } = {}) {
       if (selectorMiss) return null;
       return sel === '#send_textarea' ? textarea : null;
     },
+    querySelectorAll(sel) {
+      if (selectorMiss) return [];
+      return sel === '#send_textarea' ? [textarea] : [];
+    },
+    activeElement: null,
     // 供 copyToClipboard 的降级路径使用（createElement + execCommand('copy')）
     createElement() {
       lastCreated = {
@@ -110,6 +118,8 @@ function makeEnv({ textarea, selectorMiss = false } = {}) {
       Map,
       RegExp,
       Date,
+      setTimeout,
+      clearTimeout,
       toast: (msg, type) => toasts.push({ msg, type }),
       // 注入切片里会用这三个记日志，测试里收集起来供断言
       log: (msg) => logs.push({ level: 'info', msg }),
@@ -184,6 +194,7 @@ function check(name, actual, expected) {
 /* ---- 4. 插入光标处模式 ---- */
 {
   const ta = makeTextarea('前XX后');
+  ta.focused = true; // v1.4.2：cursor 模式需有聚焦历史，否则退化末尾
   ta.selectionStart = 1;
   ta.selectionEnd = 3;
   run({ textarea: ta, mode: 'cursor', text: '中间', cursor: 2 });
@@ -218,7 +229,7 @@ async function fallbackTests() {
     });
     check('降级失败: 返回失败', ok, false);
     await new Promise((r) => setTimeout(r, 0));
-    check('降级失败: 提示是注入失败', env.toasts.map((t) => [t.msg, t.type]), [['复制到剪贴板失败，请手动复制', 'error'], ['未找到输入框，注入失败', 'error']]);
+    check('降级失败: 只报一次注入失败', env.toasts.map((t) => [t.msg, t.type]), [['未找到输入框，注入失败', 'error']]);
     check('降级失败: 日志如实说复制也失败', /复制也失败/.test(env.logs[0].msg), true);
   }
 }
@@ -228,7 +239,7 @@ async function fallbackTests() {
   const ta = makeTextarea('');
   ta.setSelectionRange = () => { throw new Error('boom'); };
   const { ok } = run({ textarea: ta, mode: 'append', text: 'abc', cursor: 1, quiet: true });
-  check('异常: 捕获后返回失败', ok, false);
+  check('异常: setSelectionRange 失败不改变成功判定', ok, true);
   check('异常: 文本已写入', ta.value, 'abc');
 }
 
@@ -317,6 +328,129 @@ async function copyFailureTests() {
   }
 }
 
+/* ---------- v1.4.2：注入修复回归 ---------- */
+async function v142Tests() {
+  {
+    // insertText 路径保 undo：浏览器自带 input，不手动派发
+    const ta = makeTextarea('甲');
+    const { ok, env } = run({
+      textarea: ta, mode: 'append', text: '乙', cursor: 1,
+      prepare: (e) => {
+        e.sandbox.doc.execCommand = (cmd, _ui, value) => {
+          if (cmd !== 'insertText') return false;
+          const s = ta.selection[0];
+          const en = ta.selection[1];
+          ta.value = ta.value.slice(0, s) + value + ta.value.slice(en);
+          ta.events.push('input'); // 浏览器 insertText 自带
+          return true;
+        };
+      },
+    });
+    check('v142注入: insertText 成功', [ok, ta.value], [true, '甲\n乙']);
+    check('v142注入: insertText 不双发 input', ta.events.filter((x) => x === 'input').length, 1);
+    check('v142注入: insertText 光标', ta.selection, [3, 3]);
+  }
+  {
+    // 禁用/隐藏的 #send_textarea 跳过，落到下一级
+    const bad = makeTextarea('坏');
+    bad.disabled = true;
+    const good = makeTextarea('');
+    const { ok } = run({
+      textarea: bad, mode: 'append', text: '好', cursor: 1,
+      prepare: (e) => {
+        e.sandbox.doc.querySelectorAll = (sel) => (sel === '#send_textarea' ? [bad]
+          : sel === '#send_form textarea' ? [good] : []);
+      },
+    });
+    check('v142注入: 禁用输入框跳过', [ok, good.value, bad.value], [true, '好', '坏']);
+  }
+  {
+    const hidden = makeTextarea('');
+    hidden.offsetParent = null;
+    hidden.getClientRects = () => [];
+    const { ok, env } = run({ textarea: hidden, mode: 'append', text: 'x', cursor: 1 });
+    check('v142注入: 隐藏输入框走剪贴板', [ok, env.copies], [false, ['x']]);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  {
+    // cursor 模式从未聚焦过退化末尾
+    const ta = makeTextarea('abcd');
+    ta.selectionStart = 1;
+    ta.selectionEnd = 1;
+    run({ textarea: ta, mode: 'cursor', text: 'X', cursor: 1 });
+    check('v142注入: 未聚焦 cursor 退化末尾', ta.value, 'abcdX');
+  }
+  {
+    // CRLF 归一后算光标
+    const ta = makeTextarea('');
+    run({ textarea: ta, mode: 'replace', text: '甲\r\n乙', cursor: 4 });
+    check('v142注入: CRLF 归一', [ta.value, ta.selection], ['甲\n乙', [3, 3]]);
+  }
+  {
+    // focus 抛错不改变成功判定
+    const ta = makeTextarea('');
+    ta.focus = () => { throw new Error('no focus'); };
+    const { ok } = run({ textarea: ta, mode: 'append', text: 'abc', cursor: 1, quiet: true });
+    check('v142注入: focus 失败仍成功', [ok, ta.value], [true, 'abc']);
+  }
+  {
+    // input 后 value 被改写：光标夹紧仍成功
+    const ta = makeTextarea('');
+    ta.addEventListener('input', () => { ta.value = '短'; });
+    const { ok } = run({ textarea: ta, mode: 'append', text: '长长长长', cursor: 4 });
+    check('v142注入: value 改写光标夹紧', [ok, ta.selection], [true, [1, 1]]);
+  }
+  {
+    // 剪贴板降级只有最新一次 toast
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, selectorMiss: true, mode: 'append', text: '一', cursor: 1 });
+    env.sandbox.__fns.injectToInputBox('二', 1, 'append');
+    await new Promise((r) => setTimeout(r, 0));
+    check('v142注入: 剪贴板只报最新一次', env.toasts.length, 1);
+  }
+  {
+    // legacy 复制恢复原焦点/选区并移除临时节点
+    const ta = makeTextarea('原文');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    let removed = false;
+    const origCreate = env.sandbox.doc.createElement;
+    env.sandbox.doc.createElement = () => {
+      const node = origCreate();
+      node.remove = () => { removed = true; };
+      return node;
+    };
+    env.sandbox.doc.activeElement = ta;
+    ta.selectionStart = 1;
+    ta.selectionEnd = 2;
+    const ok = await env.sandbox.__fns.copyToClipboard('日志');
+    check('v142复制: legacy 成功并清理', [ok, removed], [true, true]);
+    check('v142复制: 恢复选区', ta.selection, [1, 2]);
+  }
+}
+
+async function v143Tests() {
+  {
+    // writeText 返回非 Promise/假值不当成功，走 execCommand
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    env.sandbox.host.navigator = { clipboard: { writeText: () => false } };
+    const ok = await env.sandbox.__fns.copyToClipboard('日志甲');
+    check('v143复制: writeText 返回 false 走兜底', [ok, env.copies], [true, ['日志甲']]);
+    env.sandbox.host.navigator = { clipboard: { writeText: () => undefined } };
+    const ok2 = await env.sandbox.__fns.copyToClipboard('日志乙');
+    check('v143复制: writeText 返回 undefined 走兜底', [ok2, env.copies.length], [true, 2]);
+  }
+  {
+    // writeText 挂死 3 秒超时走兜底
+    const ta = makeTextarea('');
+    const { env } = run({ textarea: ta, mode: 'append', text: 'x', cursor: 1 });
+    env.sandbox.host.navigator = { clipboard: { writeText: () => new Promise(() => {}) } };
+    const t0 = Date.now();
+    const ok = await env.sandbox.__fns.copyToClipboard('日志丙');
+    check('v143复制: writeText 超时走兜底', [ok, env.copies, Date.now() - t0 >= 2900], [true, ['日志丙'], true]);
+  }
+}
+
 function report() {
   console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
   if (fail) {
@@ -329,6 +463,8 @@ function report() {
 
 fallbackTests()
   .then(copyFailureTests)
+  .then(v142Tests)
+  .then(v143Tests)
   .then(report)
   .catch((e) => {
     console.error('测试驱动出错：', e && e.stack ? e.stack : e);

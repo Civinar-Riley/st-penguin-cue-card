@@ -33,7 +33,10 @@ const modalCode = slice('/* __MODAL_SLICE_START__ */', '/* __MODAL_SLICE_END__ *
 class FakeNode {
   constructor(tag) {
     this.tagName = String(tag).toUpperCase();
+    this.nodeType = tag === '#text' ? 3 : 1;
     this.className = '';
+    this.disabled = false;
+    this.isConnected = true;
     this.textContent = '';
     this.children = [];
     this.parent = null;
@@ -58,9 +61,23 @@ class FakeNode {
     this.attrs[k] = v;
     if (k === 'id') this.id = v;
   }
+  getAttribute(k) { return k === 'id' ? this.id : this.attrs[k]; }
+  contains(other) {
+    let n = other;
+    while (n) { if (n === this) return true; n = n.parent; }
+    return false;
+  }
+  querySelectorAll(selector) {
+    const tags = selector.split(',').map((x) => x.trim().toUpperCase());
+    return this.findAll((n) => tags.includes(n.tagName));
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  focus() { if (this._doc) this._doc.activeElement = this; }
 
   appendChild(node) {
     node.parent = this;
+    node.parentElement = this;
+    node._doc = this._doc;
     this.children.push(node);
     return node;
   }
@@ -105,19 +122,26 @@ class FakeNode {
 function makeEnv() {
   const body = new FakeNode('body');
   const doc = {
-    createElement: (tag) => new FakeNode(tag),
+    activeElement: null,
+    createElement: (tag) => { const n = new FakeNode(tag); n._doc = doc; return n; },
     createTextNode: (text) => {
       const n = new FakeNode('#text');
+      n._doc = doc;
       n.textContent = String(text);
       return n;
     },
     body,
   };
-  const state = { openModalEl: null, openModalToken: 0, openModalOnClose: null };
+  body._doc = doc;
+  const state = {
+    openModalEl: null, openModalToken: 0, openModalOnClose: null,
+    openModalConfirmClose: null, modalStack: [], modalPrevFocus: null,
+  };
   const sandbox = {
     doc,
     state,
     applyTheme: () => {},
+    MODAL_ID: 'rpt-modal',
     settings: { theme: 'dark' },
     TAG: '[test]',
     console,
@@ -135,7 +159,7 @@ function makeEnv() {
   };
   vm.createContext(sandbox);
   vm.runInContext(
-    `${elCode}\n${modalCode}\n;globalThis.__fns = { el, showModal, closeModal, modalOpen, askConfirm };`,
+    `${elCode}\n${modalCode}\n;globalThis.__fns = { el, showModal, closeModal, closeAllModals, requestCloseModal, modalOpen, askConfirm, focusableNodes };`,
     sandbox,
   );
   return { doc, state, body, fns: sandbox.__fns };
@@ -187,6 +211,7 @@ function syncTests() {
     check('基本: 标题正确', modalInfo(state).title, '标题A');
     check('基本: 按钮正确', modalInfo(state).buttons, ['取消', '确定']);
     check('基本: 令牌是 1', state.openModalToken, 1);
+    check('基本: mask 带 MODAL_ID', state.openModalEl.id, 'rpt-modal');
 
     fns.closeModal();
     check('基本: 已关闭', fns.modalOpen(), false);
@@ -420,11 +445,79 @@ async function asyncTests() {
   }
 }
 
+/* ---------- v1.4.2：叠层 / 脏表单 / 焦点 / aria ---------- */
+
+async function v142ModalTests() {
+  // 设置 -> 子弹窗压栈，关闭子弹窗恢复设置原 DOM
+  {
+    const { doc, state, fns } = makeEnv();
+    fns.showModal({ title: '设置', buttons: [{ text: '取消' }, { text: '保存', primary: true }] });
+    const settingsMask = state.openModalEl;
+    fns.showModal({ title: '预设库', stack: true, buttons: [{ text: '取消' }] });
+    check('叠层: 当前是子弹窗', modalInfo(state).title, '预设库');
+    check('叠层: 设置被隐藏保留', settingsMask.style.display, 'none');
+    check('叠层: 栈深 1', state.modalStack.length, 1);
+    clickModal(state, '取消');
+    await flush();
+    check('叠层: 关闭子弹窗回到设置', modalInfo(state).title, '设置');
+    check('叠层: 设置 DOM 是同一个', state.openModalEl === settingsMask, true);
+    check('叠层: 设置恢复显示', settingsMask.style.display, '');
+    fns.closeAllModals();
+    check('叠层: closeAllModals 清空', fns.modalOpen(), false);
+  }
+  // aria + 初始焦点
+  {
+    const { doc, state, fns } = makeEnv();
+    fns.showModal({ title: '无障碍', buttons: [{ text: '取消' }, { text: '确定', primary: true }] });
+    const box = state.openModalEl.find((n) => n.attrs && n.attrs.role === 'dialog');
+    check('aria: dialog role', box.attrs.role, 'dialog');
+    check('aria: aria-modal', box.attrs['aria-modal'], 'true');
+    check('aria: labelledby 指向标题', box.attrs['aria-labelledby'].startsWith('rpt-modal-title-'), true);
+    check('焦点: 打开后焦点在弹窗内', state.openModalEl.contains(doc.activeElement), true);
+    check('焦点: 可聚焦节点含按钮', fns.focusableNodes(box).length >= 2, true);
+    fns.closeModal();
+  }
+  // 脏表单取消先确认，继续编辑保留，放弃才关
+  {
+    const { state, fns } = makeEnv();
+    let dirty = true;
+    fns.showModal({
+      title: '编辑条目',
+      confirmClose: () => (dirty ? '有未保存修改' : ''),
+      buttons: [{ text: '取消' }, { text: '保存', primary: true, onClick: () => { dirty = false; return true; } }],
+    });
+    clickModal(state, '取消');
+    await flush();
+    check('脏表单: 取消先弹确认', modalInfo(state).title, '放弃未保存的修改？');
+    clickModal(state, '继续编辑');
+    await flush();
+    check('脏表单: 继续编辑回到原弹窗', modalInfo(state).title, '编辑条目');
+    clickModal(state, '取消');
+    await flush();
+    clickModal(state, '放弃修改');
+    await flush();
+    check('脏表单: 放弃后关闭', fns.modalOpen(), false);
+  }
+  // 干净表单直接关；保存成功强关不弹确认
+  {
+    const { state, fns } = makeEnv();
+    fns.showModal({
+      title: '编辑条目',
+      confirmClose: () => '有未保存修改',
+      buttons: [{ text: '取消' }, { text: '保存', primary: true, onClick: () => true }],
+    });
+    clickModal(state, '保存');
+    await flush();
+    check('脏表单: 保存成功直接关闭', fns.modalOpen(), false);
+  }
+}
+
 /* ---------- 入口 ---------- */
 
 (async () => {
   syncTests();
   await asyncTests();
+  await v142ModalTests();
 
   console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
   if (fail) {

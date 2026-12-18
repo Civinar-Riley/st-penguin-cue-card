@@ -404,6 +404,24 @@ declare function getTavernHelperExtensionId(): string;
 declare function getTavernVersion(): string;
 ```
 
+本项目的版本门禁（SillyTavern >= 1.18.0、酒馆助手 >= 4.0.0）：能读到版本号且低于门槛才拒绝启动；接口缺失或调用报错取不到版本时跳过门禁继续启动并记日志，不等于已确认达标。
+
+### 文件 API（酒馆助手 4.12+，自动备份用）
+
+按本项目实际用法记录（接口不存在时整体降级，不影响其他功能）：
+
+```ts
+// 上传到酒馆存档 users/files/；content 须为 base64（中文先按 UTF-8 编码），
+// 返回服务器实际保存的文件名（字符串），调用方须校验后再记录
+declare function uploadTavernFile(file_name: string, content_base64: string): Promise<string>;
+// 读取文件；返回类 Response 对象（可能带 ok/status 与 json()/text()）
+declare function getTavernFile(file_name: string): Promise<any>;
+// 删除文件（本项目只删自己命名规则内的旧备份文件）
+declare function deleteTavernFile(file_name: string): Promise<any>;
+```
+
+可用性按 `typeof uploadTavernFile === 'function' && typeof getTavernFile === 'function'` 做特性检测，而不是只比版本号。
+
 ### 脚本树管理（跨脚本操作，非脚本内也可用）
 
 ```ts
@@ -418,7 +436,7 @@ declare function getAllEnabledScriptButtons(): { [script_id: string]: { button_i
 
 ## 十、版本要求与 API 引入版本
 
-> 本地资料的更新日志停在 **4.6.3**（2025 年 9 月整理），核实日期 2026-10-12 时酒馆助手最新为 **4.11.3**。查最新变更请到官方文档站或 GitHub。
+> 本地资料的更新日志停在 **4.6.3**（2025 年 9 月整理），核实日期 2026-10-12 时酒馆助手最新为 **4.11.3**；此后本项目已用到 4.12+ 的文件 API，并按酒馆助手 4.13.1 做过 mock 回归。查最新变更请到官方文档站或 GitHub。
 
 ### 酒馆助手自身的版本要求
 
@@ -442,8 +460,9 @@ declare function getAllEnabledScriptButtons(): { [script_id: string]: { button_i
 | `appendInexistentScriptButtons` | **3.4.0** | "新增 appendInexistentScriptButtons 函数, 便于为已经有按钮的脚本新增脚本按钮" |
 | `getButtonEvent` | **3.4.8** | "新增 getButtonEvent 来获取脚本按钮对应的事件"；同时弃用 `eventOnButton` |
 | `getWorldbook` | 早于 3.4.0（3.4.0 改为按自定义顺序返回） | — |
+| `uploadTavernFile` / `getTavernFile` / `deleteTavernFile`（文件 API） | **4.12**（自动备份依赖，特性检测降级） | 本项目实际用法见上「文件 API」 |
 
-**结论**：本项目实际需要的酒馆助手版本门槛很低（3.4.8 即可），但项目定为 **4.x 以上**，理由是 4.x 的接口与 `@types` 类型定义一致、且当前最新已是 4.11.3。
+**结论**：本项目基础功能实际需要的酒馆助手版本门槛很低（3.4.8 即可），项目门禁定为 **4.0.0 以上**（SillyTavern 1.18.0 以上）；自动备份另需 **4.12+ 的文件 API**，缺失时只禁用备份、其余照常。
 
 ### 输入框相关 API：确认不存在
 

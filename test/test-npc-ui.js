@@ -76,6 +76,9 @@ this.value = '';
 this.checked = false;
 this.disabled = false;
 this.offsetWidth = 420;
+this.isConnected = true;
+this.offsetParent = {};
+this.getClientRects = () => [{ width: 420, height: 300 }];
 this.offsetHeight = 300;
 this._text = '';
 this._classes = new Set();
@@ -108,6 +111,13 @@ if (k === 'id') this.id = v;
 
 getAttribute(k) { return k === 'id'? this.id: this.attrs[k];}
 
+insertBefore(node, ref) {
+node.parentNode = this;
+const i = ref ? this.children.indexOf(ref) : -1;
+if (i >= 0) this.children.splice(i, 0, node);
+else this.children.push(node);
+return node;
+}
 appendChild(node) {
 if (node.tagName === '#FRAGMENT') {
 for (const c of [...node.children]) this.appendChild(c);
@@ -115,6 +125,7 @@ return node;
 }
 if (node.parent) node.remove();
 node.parent = this;
+node._doc = this._doc;
 node.parentElement = this.nodeType === 1? this: null;
 this.children.push(node);
 return node;
@@ -169,7 +180,7 @@ if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(
 }
 
 getBoundingClientRect() { return { left: 100, top: 100, width: 420, height: 300, right: 520, bottom: 400};}
-focus() {}
+focus() { if (this._doc) this._doc.activeElement = this; }
 setSelectionRange() {}
 select() {}
 }
@@ -181,13 +192,14 @@ const body = new FakeNode('body');
 root.appendChild(head);
 root.appendChild(body);
 const doc = {
+activeElement: null,
 documentElement: root,
 head,
 body,
 readyState: 'complete',
-createElement: (tag) => new FakeNode(tag),
-createTextNode: (text) => { const n = new FakeNode('#text'); n._text = String(text); return n;},
-createDocumentFragment: () => new FakeNode('#fragment'),
+createElement: (tag) => { const n = new FakeNode(tag); n._doc = doc; return n; },
+createTextNode: (text) => { const n = new FakeNode('#text'); n._doc = doc; n._text = String(text); return n;},
+createDocumentFragment: () => { const n = new FakeNode('#fragment'); n._doc = doc; return n; },
 getElementById: (id) => root._walk([]).find((n) => n.id === id) || null,
 querySelector: (sel) => root.querySelector(sel),
 querySelectorAll: (sel) => root.querySelectorAll(sel),
@@ -197,6 +209,7 @@ execCommand: () => true,
 _root: root,
 };
 root.parent = doc;
+root._doc = doc; head._doc = doc; body._doc = doc;
 return doc;
 }
 
@@ -276,8 +289,10 @@ getWorldbook: async (name) => books[name] || [],
 getCharacter: () => ({ first_messages: ['\u3010沈砚\u3011你终于来了。\n林澈：“走吧。”']}),
 getLastMessageId: () => 4,
 getChatMessages: (range) => {
-if (range!== '0-4') throw new Error(`意外的聊天范围：${range}`);
-return chat;
+if (typeof range === 'number') return chat.filter((m) => m.message_id === range);
+const m = String(range).match(/^(\d+)-(\d+)$/);
+if (!m) throw new Error(`意外的聊天范围：${range}`);
+return chat.filter((x) => x.message_id >= Number(m[1]) && x.message_id <= Number(m[2]));
 },
 // v1.4.0：酒馆 files（4.12+）与静默生成。files 存 base64 解码后的文本，方便断言
 uploadTavernFile: async (filename, base64) => {
@@ -368,24 +383,25 @@ check('弹窗: 默认 NPC 页签', tabs[0].classList.contains('rpt-active'), tru
 
 const items = mask.querySelectorAll('.rpt-check-item');
 const names = items.map((it) => it.querySelector('.rpt-check-name').textContent);
-check('扫描: 找到五个 NPC', items.length, 5);
+check('扫描: 找到六个候选（含低可信地点）', items.length, 6);
 check('扫描: 含停用的世界书 NPC', names.some((n) => n.startsWith('杜衡') && n.includes('世界书已停用')), true);
 check('扫描: 徐渭排第一', names[0].startsWith('徐渭'), true);
 check('扫描: 含聊天书 NPC', names.some((n) => n.startsWith('柳娘')), true);
 check('扫描: 含开场白 NPC', names.some((n) => n.startsWith('沈砚')), true);
 check('扫描: 含聊天新 NPC', names.some((n) => n.startsWith('阿棠')), true);
-check('扫描: 地点被排除', names.some((n) => n.startsWith('青云城')), false);
+check('扫描: 地点低可信保留', names.some((n) => n.startsWith('青云城') && n.includes('低可信')), true);
 check('扫描: 主角色被排除', names.some((n) => n.startsWith('林澈')), false);
 check('扫描: 人设被排除', names.some((n) => n.startsWith('阿宁')), false);
 check('扫描: 徐渭带世界书与聊天标签', names[0].includes('世界书') && names[0].includes('聊天·第2楼'), true);
 check('扫描: 阿棠带登场楼层', names.find((n) => n.startsWith('阿棠')).includes('聊天·第3楼'), true);
 
 const hint = mask.querySelector('.rpt-hint').textContent;
-check('扫描: 汇总文案', hint.includes('已扫描 2 本世界书、5 条聊天记录'), true);
+check('扫描: 汇总文案', hint.includes('已成功扫描 2 本世界书、5 条聊天记录'), true);
 
 const boxes = items.map((it) => it.querySelector('input'));
 const duhengIdx = names.findIndex((n) => n.startsWith('杜衡'));
-check('勾选: 高可信默认勾选', boxes.every((b, i) => i === duhengIdx || b.checked), true);
+check('勾选: 高可信默认勾选', boxes.every((b, i) => i === duhengIdx || names[i].startsWith('青云城') || b.checked), true);
+check('勾选: 低可信地点不自动勾', boxes[names.findIndex((n) => n.startsWith('青云城'))].checked, false);
 check('勾选: 停用条目不自动勾', boxes[duhengIdx].checked, false);
 
 // 取消勾选阿棠
@@ -419,7 +435,7 @@ fire(importBtn, 'click');
 await flush();
 const mask2 = doc.querySelector('.rpt-modal-mask');
 const items2 = mask2.querySelectorAll('.rpt-check-item');
-check('重扫: 只剩未导入的两个', items2.length, 2);
+check('重扫: 只剩未导入的三个', items2.length, 3);
 const names2 = items2.map((it) => it.querySelector('.rpt-check-name').textContent);
 check('重扫: 剩下阿棠与杜衡', names2.some((n) => n.startsWith('阿棠')) && names2.some((n) => n.startsWith('杜衡')), true);
 const hint2 = mask2.querySelector('.rpt-hint').textContent;
@@ -429,12 +445,12 @@ check('重扫: 提示已跳过已导入', hint2.includes('已跳过'), true);
 const wbTab = mask2.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'worldbook');
 fire(wbTab, 'click');
 await flush();
-const wbNames = mask2.querySelectorAll('.rpt-check-item').map((it) => it.querySelector('.rpt-check-name').textContent);
+const wbNames = mask2.querySelector('[data-pane="worldbook"]').querySelectorAll('.rpt-check-item').map((it) => it.querySelector('.rpt-check-name').textContent);
 check('旧页签: 已导入 NPC 不重复', wbNames.some((n) => n === 'NPC-徐渭' || n === '柳娘'), false);
 check('旧页签: 地点条目仍在', wbNames.includes('青云城'), true);
 
 // 群聊场景（v1.3.3 回归）：当前角色名为空时，群成员靠 SillyTavern.getContext 排除
-const cancelBtn = mask2.querySelectorAll('.rpt-btn').find((b) => b.textContent === '取消');
+const cancelBtn = mask2.querySelector('[data-pane="worldbook"]').querySelectorAll('.rpt-btn').find((b) => b.textContent === '取消');
 fire(cancelBtn, 'click');
 await flush();
 check('群聊: 弹窗已关闭', doc.querySelector('.rpt-modal-mask'), null);
@@ -464,7 +480,7 @@ const names3 = items3.map((it) => it.querySelector('.rpt-check-name').textConten
 check('群聊: 成员林澈被排除', names3.some((n) => n.startsWith('林澈')), false);
 check('群聊: 成员沈砚被排除', names3.some((n) => n.startsWith('沈砚')), false);
 check('群聊: 非成员阿棠保留', names3.some((n) => n.startsWith('阿棠')), true);
-check('群聊: 只剩阿棠与杜衡', items3.length, 2);
+check('群聊: 只剩阿棠杜衡与低可信地点', items3.length, 3);
 }
 
 /* ---------- 以下场景各起一个全新的假酒馆，互不串数据 ---------- */
@@ -489,7 +505,7 @@ return { sandbox, doc, panel: doc.getElementById('rpt-panel')};
 }
 
 const btnByText = (root, text) => root.querySelectorAll('.rpt-btn').find((b) => b.textContent === text);
-const modalOf = (doc) => doc.querySelector('.rpt-modal-mask');
+const modalOf = (doc) => doc.querySelectorAll('.rpt-modal-mask').find((m) => m.style.display !== 'none') || null;
 /** 等真实时间：flush 只排空微任务与 setImmediate，等不到脚本里的 setTimeout */
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
@@ -514,7 +530,8 @@ const mask = modalOf(doc);
 fire(mask.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'worldbook'), 'click');
 await flush();
 
-const items = () => mask.querySelectorAll('.rpt-check-item');
+const wbPane = mask.querySelector('[data-pane="worldbook"]');
+const items = () => wbPane.querySelectorAll('.rpt-check-item');
 const previewOf = (item) => item.querySelector('.rpt-check-preview').textContent;
 check('世界书页签: 两本书的同名条目都列出', items().map(previewOf).filter((p) => p.includes('徐渭')).length, 2);
 
@@ -522,11 +539,11 @@ check('世界书页签: 两本书的同名条目都列出', items().map(previewO
 const jiaBox = items().find((item) => previewOf(item).startsWith('甲书')).querySelector('input');
 jiaBox.checked = true;
 fire(jiaBox, 'change');
-fire(mask.querySelector('.rpt-input'), 'input');
+fire(wbPane.querySelector('.rpt-input'), 'input');
 await new Promise((r) => setTimeout(r, 200));
 check('世界书页签: 重绘后只勾了点过的那一条', items().filter((item) => item.querySelector('input').checked).map(previewOf), ['甲书里的徐渭，冷漠剑客。']);
 
-fire(btnByText(mask, '导入所选'), 'click');
+fire(btnByText(wbPane, '导入所选'), 'click');
 await flush();
 const saved = saves.filter((s) => s.type === 'character').pop().vars['企鹅提词板'];
 check('世界书页签: 只导入一条', saved.entries.map((e) => [e.title, e.source.worldbook]), [['徐渭', '甲书']]);
@@ -637,7 +654,7 @@ check('导入JSON: 计划摘要写明两条都导入', confirmMask.textContent.i
 
 fire(btnByText(confirmMask, '确认导入'), 'click');
 await flush();
-check('导入JSON: 弹窗已关闭', modalOf(doc), null);
+check('导入JSON: 成功后回到设置弹窗', modalOf(doc).querySelector('h3').textContent, '设置');
 const saved = saves.filter((s) => s.type === 'global').pop().vars['企鹅提词板'];
 check('导入JSON: 文件内重名的两条都保留', saved.entries.map((e) => e.title), ['徐渭', '徐渭 2']);
 check('导入JSON: 两条内容各自原样', saved.entries.map((e) => e.content), ['徐渭：“|”', '徐渭（本卡）：“|”']);
@@ -982,6 +999,863 @@ TavernHelper.getTavernHelperVersion = origHelper;
 }
 }
 
+/* ---------- v1.4.2 第一批：数据层/集成 ---------- */
+
+async function v142LegacyDirtyScenario() {
+// 旧键：较新旧键为空时不遮蔽较早旧键；重复 id 读取去重
+resetData();
+tables.global = {
+'角色提词器': { version: 1, entries: [], importedWorldbookEntries: {} },
+'角色名注入': { version: 1, entries: [{ id: 'g1', title: '更早通用', desc: '', content: '甲：“|”' }], importedWorldbookEntries: {} },
+};
+tables.character = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, entries: [
+{ id: 'dup', title: '本卡一', desc: '', content: '甲：“|”' },
+{ id: 'dup', title: '本卡二', desc: '', content: '乙：“|”' },
+] } };
+{
+const { panel } = await bootPanel();
+const ids = panel.querySelectorAll('.rpt-item').map((n) => n.dataset.id);
+check('v142旧键: 重复 id 已去重', new Set(ids).size, 2);
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+check('v142旧键: 空的较新旧键不遮蔽数据',
+panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent), ['更早通用']);
+}
+// 分池禁写：通用池脏数据只禁通用，本卡照常保存
+resetData();
+tables.global = { '企鹅提词板': { version: 1, entries: 'bad', importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, entries: [
+{ id: 'c1', title: '本卡条目', desc: '', content: '甲：“|”' },
+] } };
+{
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="add"]'), 'click');
+await flush();
+modalOf(doc).querySelectorAll('.rpt-input')[0].value = '新本卡';
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+check('v142分池: 本卡池脏通用时仍可保存',
+tables.character['企鹅提词板'].entries.map((e) => e.title), ['本卡条目', '新本卡']);
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+fire(panel.querySelector('[data-act="add"]'), 'click');
+await flush();
+modalOf(doc).querySelectorAll('.rpt-input')[0].value = '新通用';
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+check('v142分池: 脏通用池拒绝写盘', tables.global['企鹅提词板'].entries, 'bad');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+}
+// store version>1 拒绝写盘
+resetData();
+tables.global = { '企鹅提词板': { version: 2, entries: [{ id: 'f1', title: '未来条目', desc: '', content: '甲：“|”' }], importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+fire(panel.querySelector('[data-act="add"]'), 'click');
+await flush();
+modalOf(doc).querySelectorAll('.rpt-input')[0].value = '不该写入';
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+check('v142版本: version>1 不写盘',
+tables.global['企鹅提词板'].entries.map((e) => e.title), ['未来条目']);
+}
+}
+
+async function v142NoCardBackupScenario() {
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false }, entries: [
+{ id: 'g1', title: '通用条目', desc: '', content: '甲：“|”' },
+] } };
+tables.character = {};
+tavernFiles['penguin-cue-card-backup.json'] = JSON.stringify({
+__企鹅提词板__: true, __企鹅提词板备份__: true, version: 1, cardName: '旧卡',
+global: [], card: [{ id: 'c1', title: '旧本卡', desc: '', content: '乙：“|”' }],
+importedWorldbookEntries: { global: {}, card: { '江湖书': ['NPC-徐渭'] } },
+settings: {},
+});
+const origGetVars = TavernHelper.getVariables;
+const origName = TavernHelper.getCurrentCharacterName;
+TavernHelper.getVariables = (opt) => {
+if (opt && opt.type === 'character') throw new Error('no character');
+return tables.global;
+};
+TavernHelper.getCurrentCharacterName = () => '';
+try {
+const { doc, panel } = await bootPanel(({ sandbox }) => {
+sandbox.SillyTavern = { getContext: () => ({ groupId: null, characterId: null, groups: [], characters: [] }) };
+});
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+const payload = JSON.parse(tavernFiles['penguin-cue-card-backup.json']);
+check('v142无卡备份: 合并旧备份本卡部分', payload.card.map((e) => e.title), ['旧本卡']);
+check('v142无卡备份: 通用池是当前数据', payload.global.map((e) => e.title), ['通用条目']);
+check('v142无卡备份: 导入记录合并', payload.importedWorldbookEntries.card, { '江湖书': ['NPC-徐渭'] });
+// 旧备份不存在（404）时新建，不再误跳过
+delete tavernFiles['penguin-cue-card-backup.json'];
+const uploadsBefore = uploadLog.length;
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+check('v142无卡备份: 404 时新建备份', uploadLog.length, uploadsBefore + 1);
+check('v142无卡备份: 新备份本卡为 null', JSON.parse(tavernFiles['penguin-cue-card-backup.json']).card, null);
+// 旧备份损坏（非 404）时跳过，不覆盖
+tavernFiles['penguin-cue-card-backup.json'] = 'not-json';
+const uploadsBefore2 = uploadLog.length;
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+check('v142无卡备份: 旧备份损坏时跳过', uploadLog.length, uploadsBefore2);
+check('v142无卡备份: 损坏文件未被覆盖', tavernFiles['penguin-cue-card-backup.json'], 'not-json');
+} finally {
+TavernHelper.getVariables = origGetVars;
+TavernHelper.getCurrentCharacterName = origName;
+}
+}
+
+async function v142MutateConcurrencyScenario() {
+resetData();
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false }, entries: [
+{ id: 'a', title: '甲', desc: '', content: '甲：“|”' },
+{ id: 'b', title: '乙', desc: '', content: '乙：“|”' },
+] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+const origInsert = TavernHelper.insertOrAssignVariables;
+let releaseFirst = null;
+let insertCalls = 0;
+TavernHelper.insertOrAssignVariables = async (vars, opt) => {
+insertCalls++;
+if (insertCalls === 1) {
+await new Promise((resolve) => { releaseFirst = resolve; });
+throw new Error('disk full');
+}
+return origInsert(vars, opt);
+};
+try {
+const { panel } = await bootPanel();
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+const itemOf = (title) => panel.querySelectorAll('.rpt-item')
+.find((it) => it.querySelector('.rpt-item-title').textContent.startsWith(title));
+// 并发两次置顶：第一次保存失败回滚，不得抹掉第二次
+fire(itemOf('甲').querySelector('[data-act="pin"]'), 'click');
+fire(itemOf('乙').querySelector('[data-act="pin"]'), 'click');
+await flush(10);
+releaseFirst();
+await flush();
+const entries = tables.global['企鹅提词板'].entries;
+check('v142事务: 第一次失败已回滚', entries.find((e) => e.title === '甲').pinned, false);
+check('v142事务: 第二次改动保留', entries.find((e) => e.title === '乙').pinned, true);
+} finally {
+TavernHelper.insertOrAssignVariables = origInsert;
+}
+}
+
+async function v142ImportConflictScenario() {
+resetData();
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false }, entries: [
+{ id: 'g1', title: '徐渭', desc: '', content: '我的：“|”' },
+] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+fire(btnByText(modalOf(doc), '导入条目…'), 'click');
+modalOf(doc).querySelector('.rpt-textarea').value = JSON.stringify({
+__企鹅提词板__: true, version: 1, settings: { theme: 'dark' },
+global: [
+{ id: 'a1', title: '徐渭', desc: '', content: '对方一：“|”' },
+{ id: 'a2', title: '徐渭', desc: '', content: '对方二：“|”' },
+],
+});
+fire(btnByText(modalOf(doc), '下一步'), 'click');
+await flush();
+const confirmMask = modalOf(doc);
+check('v142导入: 被忽略字段有警告', confirmMask.textContent.includes('settings'), true);
+const selects = confirmMask.querySelectorAll('select[data-conflict]');
+check('v142导入: 同名两条各有冲突选择', selects.length, 2);
+// 第一条跳过、第二条覆盖：按索引记录，不共用键
+selects[0].value = 'skip';
+fire(selects[0], 'change');
+selects[1].value = 'theirs';
+fire(selects[1], 'change');
+fire(btnByText(confirmMask, '确认导入'), 'click');
+await flush();
+check('v142导入: 冲突选择互不串扰',
+tables.global['企鹅提词板'].entries.map((e) => e.content), ['对方二：“|”']);
+}
+
+async function v142AiScenario() {
+resetData();
+TavernHelper.getCurrentCharacterName = () => '林澈';
+chat.splice(0, chat.length,
+{ message_id: 0, name: '林澈', role: 'assistant', message: '【沈砚】你来了。' },
+{ message_id: 1, name: '林澈', role: 'assistant', message: '柳娘：“客官请。”' });
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false, aiNpcExtract: true }, entries: [] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+const origRaw = TavernHelper.generateRaw;
+const genConfigs = [];
+TavernHelper.generateRaw = async () => { throw new Error('raw down'); };
+TavernHelper.generate = async (config) => {
+genConfigs.push(config);
+return '["白芷"]';
+};
+try {
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const mask = modalOf(doc);
+const aiBtn = mask.querySelectorAll('.rpt-btn').find((b) => b.textContent.includes('AI 辅助提取'));
+fire(aiBtn, 'click');
+await flush();
+check('v142AI: generateRaw 失败降级 generate', genConfigs.length, 1);
+check('v142AI: 降级传 max_chat_history 0', genConfigs[0].max_chat_history, 0);
+check('v142AI: 传 generation_id', typeof genConfigs[0].generation_id, 'string');
+check('v142AI: 降级结果并入',
+mask.querySelectorAll('.rpt-check-name').some((n) => n.textContent.startsWith('白芷')), true);
+fire(btnByText(mask, '取消'), 'click');
+await flush();
+
+// 关弹窗停止生成
+let releaseGen = null;
+const stopped = [];
+TavernHelper.generateRaw = (config) => new Promise((resolve) => {
+releaseGen = () => resolve('["不该出现"]');
+genConfigs.push(config);
+});
+TavernHelper.stopGenerationById = (id) => { stopped.push(id); return true; };
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const mask2 = modalOf(doc);
+fire(mask2.querySelectorAll('.rpt-btn').find((b) => b.textContent.includes('AI 辅助提取')), 'click');
+await flush(10);
+fire(btnByText(mask2, '取消'), 'click');
+await flush(10);
+check('v142AI: 关弹窗 stopGenerationById', stopped.length, 1);
+check('v142AI: 停止的是本次 generation_id', stopped[0], genConfigs[genConfigs.length - 1].generation_id);
+releaseGen();
+await flush();
+check('v142AI: 关闭后返回不弹新弹窗', modalOf(doc), null);
+} finally {
+TavernHelper.generateRaw = origRaw;
+delete TavernHelper.generate;
+delete TavernHelper.stopGenerationById;
+}
+}
+
+async function v142InstanceAndReloadScenario() {
+resetData();
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false }, entries: [
+{ id: 'g1', title: '通用甲', desc: '', content: '甲：“|”' },
+] } };
+tables.character = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, entries: [
+{ id: 'c1', title: '本卡乙', desc: '', content: '乙：“|”' },
+] } };
+const { sandbox, doc, panel } = await bootPanel();
+// openPanel 重读：外部改数据后关开面板能看到
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+tables.global['企鹅提词板'].entries.push({ id: 'g2', title: '通用丙', desc: '', content: '丙：“|”' });
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+await flush();
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+check('v142面板: 打开时重读数据',
+panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent), ['通用甲', '通用丙']);
+// 双实例接管：同宿主再跑一份脚本，旧实例 dispose，只剩一个面板
+vm.runInContext(source, sandbox, { filename: '企鹅提词板.js' });
+await flush();
+check('v142接管: 旧面板已摘除', doc.querySelectorAll('#rpt-panel').length, 0);
+check('v142接管: 令牌存 dispose',
+typeof sandbox.__RPT_ACTIVE_TOKEN__.dispose, 'function');
+eventHandlers['btn:企鹅提词板']();
+await flush();
+check('v142接管: 新面板只有一个', doc.querySelectorAll('#rpt-panel').length, 1);
+check('v142接管: 新实例可开面板',
+doc.getElementById('rpt-panel').classList.contains('rpt-hidden'), false);
+}
+
+async function v142GroupWorldbookScenario() {
+resetData();
+books['成员书'] = [
+{ uid: 1, name: '白芷', content: '白芷，性格温婉。年龄：十九。外貌：清秀。', enabled: true, strategy: { keys: ['白芷'] } },
+];
+const origBinds = TavernHelper.getCharWorldbookNames;
+const origName = TavernHelper.getCurrentCharacterName;
+TavernHelper.getCurrentCharacterName = () => '';
+TavernHelper.getCharWorldbookNames = async (who) => {
+if (who === '林澈') return { primary: '成员书', additional: [] };
+if (who === 'current') return { primary: '江湖书', additional: [] };
+return { primary: null, additional: [] };
+};
+chat.splice(0, chat.length,
+{ message_id: 0, name: '沈砚', role: 'assistant', message: '沈砚：“我先到了。”' },
+{ message_id: 1, name: '林澈', role: 'assistant', message: '林澈：“走吧。”' });
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false }, entries: [] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+try {
+const { doc, panel } = await bootPanel(({ sandbox }) => {
+sandbox.SillyTavern = {
+getContext: () => ({
+groupId: 'g1',
+groups: [{ id: 'g1', members: ['林澈.png', '沈砚.png', '不存在.png'] }],
+characters: [
+{ avatar: '林澈.png', name: '林澈' },
+{ avatar: '沈砚.png', name: '沈砚' },
+],
+}),
+};
+});
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const names = modalOf(doc).querySelectorAll('.rpt-check-name').map((n) => n.textContent);
+check('v142群聊: 成员绑定世界书被扫描', names.some((n) => n.startsWith('白芷')), true);
+check('v142群聊: 成员仍被排除', names.some((n) => n.startsWith('林澈') || n.startsWith('沈砚')), false);
+} finally {
+delete books['成员书'];
+TavernHelper.getCharWorldbookNames = origBinds;
+TavernHelper.getCurrentCharacterName = origName;
+}
+}
+
+async function v142RestoreSettingsFailScenario() {
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false, theme: 'auto' }, entries: [
+{ id: 'g1', title: '旧通用', desc: '', content: '甲：“|”' },
+] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+tavernFiles['penguin-cue-card-backup.json'] = JSON.stringify({
+__企鹅提词板__: true, __企鹅提词板备份__: true, version: 1,
+global: [{ id: 'g2', title: '恢复通用', desc: '', content: '乙：“|”' }],
+card: [], settings: { theme: 'dark', autoBackup: false },
+});
+const origInsert = TavernHelper.insertOrAssignVariables;
+TavernHelper.insertOrAssignVariables = async (vars, opt) => {
+const payload = vars['企鹅提词板'];
+if (payload && payload.settings && payload.settings.theme === 'dark') {
+throw new Error('settings save down');
+}
+return origInsert(vars, opt);
+};
+const toasts = [];
+try {
+const { doc, panel } = await bootPanel(({ sandbox }) => {
+sandbox.toastr.error = (msg) => toasts.push(msg);
+});
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '从备份恢复…'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '确认恢复'), 'click');
+await flush();
+check('v142恢复: 通用池已恢复',
+panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent), ['恢复通用']);
+check('v142恢复: 设置失败如实报告部分完成',
+toasts.some((m) => m.includes('设置未恢复')), true);
+check('v142恢复: 设置内存已回滚',
+tables.global['企鹅提词板'].settings.theme, 'auto');
+} finally {
+TavernHelper.insertOrAssignVariables = origInsert;
+}
+}
+
+async function v142UiScenario() {
+resetData();
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false, theme: 'auto', autoCloseAfterInject: false }, entries: [
+{ id: 'a', title: '甲', desc: '', content: '甲：“|”', group: 'NPC' },
+{ id: 'b', title: '乙', desc: '', content: '乙：“|”', group: '' },
+{ id: 'c', title: '丙', desc: '', content: '丙：“|”', group: 'NPC' },
+] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [
+{ id: 'd', title: '本卡丁', desc: '', content: '丁：“|”' },
+], importedWorldbookEntries: {} } };
+const toastOpts = [];
+let darkTheme = false;
+let moCallback = null;
+const { sandbox, doc, panel } = await bootPanel(({ sandbox: sb, doc: fakeDoc }) => {
+const ta = fakeDoc.createElement('textarea');
+ta.id = 'send_textarea';
+ta.value = '';
+fakeDoc.body.appendChild(ta);
+sb.toastr.warning = (msg, title, opts) => toastOpts.push(opts);
+sb.getComputedStyle = () => ({
+backgroundColor: 'rgba(0, 0, 0, 0)',
+getPropertyValue: (k) => (k === '--SmartThemeBlurTintColor'
+? (darkTheme ? '#111111' : '#ffffff')
+: k === '--SmartThemeBodyColor' ? (darkTheme ? '#eeeeee' : '#111111') : ''),
+});
+sb.MutationObserver = class {
+constructor(cb) { moCallback = cb; }
+observe() {}
+disconnect() {}
+};
+});
+const titles = () => panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent.replace(/NPC/g, ''));
+const itemOf = (title) => panel.querySelectorAll('.rpt-item')
+.find((it) => it.querySelector('.rpt-item-title').textContent.startsWith(title));
+
+// aria / 焦点 / 主题变量
+check('v142UI: 面板 role dialog', panel.attrs.role, 'dialog');
+check('v142UI: 搜索框 aria-label', panel.querySelector('.rpt-search').attrs['aria-label'], '搜索条目');
+check('v142UI: 状态 aria-live', panel.querySelector('.rpt-status').attrs['aria-live'], 'polite');
+check('v142UI: 打开面板焦点进搜索框', doc.activeElement === panel.querySelector('.rpt-search'), true);
+check('v142UI: CSS 变量判浅色', panel.classList.contains('rpt-light'), true);
+check('v142UI: 悬浮球跟随浅色', doc.getElementById('rpt-ball').classList.contains('rpt-light'), true);
+darkTheme = true;
+if (moCallback) moCallback();
+await tick(160);
+check('v142UI: 主题变化后跟随深色', panel.classList.contains('rpt-light'), false);
+
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+check('v142UI: 页签 aria-selected', panel.querySelector('.rpt-tab[data-pool="global"]').attrs['aria-selected'], 'true');
+check('v142UI: 通用池三条', titles(), ['甲', '乙', '丙']);
+
+// 搜索防抖未到时 Enter 先 flush 再注入选中条目
+const search = panel.querySelector('.rpt-search');
+search.value = '甲';
+fire(search, 'input');
+fire(search, 'keydown', { key: 'Enter' });
+await flush();
+check('v142UI: Enter flush 搜索', titles(), ['甲']);
+check('v142UI: Enter 注入选中条目', panel.querySelector('.rpt-status').textContent.includes('已注入：甲'), true);
+search.value = '';
+fire(search, 'input');
+await tick(160);
+check('v142UI: 清空搜索恢复列表', titles(), ['甲', '乙', '丙']);
+
+// Esc: IME 组词中不关，正常 Esc 关闭且 stopPropagation
+fire(search, 'keydown', { key: 'Escape', isComposing: true });
+check('v142UI: IME 组词中 Esc 不关面板', panel.classList.contains('rpt-hidden'), false);
+const escEvt = fire(search, 'keydown', { key: 'Escape' });
+check('v142UI: Esc 关面板', panel.classList.contains('rpt-hidden'), true);
+check('v142UI: Esc 已 stopPropagation', escEvt._stop, true);
+
+// 400ms 防重开只针对点击外部
+eventHandlers['btn:企鹅提词板']();
+await flush(10);
+fire(doc.body, 'mousedown');
+check('v142UI: 点击外部关闭', panel.classList.contains('rpt-hidden'), true);
+eventHandlers['btn:企鹅提词板']();
+check('v142UI: 外部关闭后 400ms 内防重开', panel.classList.contains('rpt-hidden'), true);
+await tick(450);
+eventHandlers['btn:企鹅提词板']();
+await flush(10);
+check('v142UI: 400ms 后可重开', panel.classList.contains('rpt-hidden'), false);
+fire(panel.querySelector('[data-act="close"]'), 'click');
+eventHandlers['btn:企鹅提词板']();
+await flush(10);
+check('v142UI: 主动关闭后可立即重开', panel.classList.contains('rpt-hidden'), false);
+
+// 置顶连点以事务内实时值翻转
+const pinBtn = itemOf('甲').querySelector('[data-act="pin"]');
+check('v142UI: 置顶 aria-pressed 初始', pinBtn.attrs['aria-pressed'], 'false');
+fire(pinBtn, 'click');
+fire(pinBtn, 'click');
+await flush();
+check('v142UI: 置顶连点两次回到未置顶',
+tables.global['企鹅提词板'].entries.find((e) => e.title === '甲').pinned, false);
+
+// 未分组筛选删光后自动回全部
+const ungroupedChip = panel.querySelectorAll('.rpt-chip').find((c) => c.textContent.startsWith('未分组'));
+check('v142UI: 未分组 chip 存在', !!ungroupedChip, true);
+fire(ungroupedChip, 'click');
+await flush();
+check('v142UI: 未分组筛选', titles(), ['乙']);
+fire(itemOf('乙').querySelector('[data-act="del"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '删除'), 'click');
+await flush();
+check('v142UI: 未分组删光后回全部', titles(), ['甲', '丙']);
+check('v142UI: 未分组 chip 已消失',
+panel.querySelectorAll('.rpt-chip').some((c) => c.textContent.startsWith('未分组')), false);
+fire(panel.querySelector('[data-act="undoDelete"]'), 'click');
+await flush();
+check('v142UI: 撤销恢复乙', titles().includes('乙'), true);
+
+// 设置子弹窗压栈保留表单 + toast escapeHtml + Tab 陷阱 + 脏确认
+const settingsBtn = panel.querySelector('[data-act="settings"]');
+doc.activeElement = settingsBtn;
+fire(settingsBtn, 'click');
+await flush();
+let mask = modalOf(doc);
+check('v142UI: 设置弹窗标题', mask.querySelector('h3').textContent, '设置');
+check('v142UI: 焦点进设置弹窗', mask.contains(doc.activeElement), true);
+const themeSelect = mask.querySelector('#rpt-setting-theme');
+themeSelect.value = 'light';
+fire(btnByText(mask, '📚 预设库'), 'click');
+await flush();
+mask = modalOf(doc);
+check('v142UI: 子弹窗在顶层', mask.querySelector('h3').textContent, '预设库');
+fire(btnByText(mask, '加入通用池'), 'click');
+await flush();
+check('v142UI: toast escapeHtml', toastOpts.some((o) => o && o.escapeHtml === true), true);
+fire(btnByText(mask, '取消'), 'click');
+await flush();
+mask = modalOf(doc);
+check('v142UI: 子弹窗关闭回到设置', mask.querySelector('h3').textContent, '设置');
+check('v142UI: 设置表单保留未保存值', mask.querySelector('#rpt-setting-theme').value, 'light');
+const focusables = mask.querySelectorAll('button,input,textarea,select')
+.filter((n) => !n.disabled && n.style.display !== 'none');
+doc.activeElement = focusables[focusables.length - 1];
+fire(doc.activeElement, 'keydown', { key: 'Tab' });
+check('v142UI: Tab 焦点陷阱回首个', doc.activeElement === focusables[0], true);
+fire(btnByText(mask, '取消'), 'click');
+await flush();
+check('v142UI: 设置脏关闭先确认', modalOf(doc).querySelector('h3').textContent, '放弃未保存的修改？');
+fire(btnByText(modalOf(doc), '继续编辑'), 'click');
+await flush();
+check('v142UI: 继续编辑回设置', modalOf(doc).querySelector('h3').textContent, '设置');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '放弃修改'), 'click');
+await flush();
+check('v142UI: 放弃设置后关闭', modalOf(doc), null);
+check('v142UI: 关闭弹窗焦点恢复', doc.activeElement === settingsBtn, true);
+
+// 保存浅色后悬浮球跟随
+fire(settingsBtn, 'click');
+await flush();
+modalOf(doc).querySelector('#rpt-setting-theme').value = 'light';
+fire(btnByText(modalOf(doc), '保存'), 'click');
+await flush();
+check('v142UI: 保存浅色后面板浅色', panel.classList.contains('rpt-light'), true);
+check('v142UI: 保存浅色后悬浮球浅色', doc.getElementById('rpt-ball').classList.contains('rpt-light'), true);
+
+// 编辑器脏确认
+fire(panel.querySelector('[data-act="add"]'), 'click');
+await flush();
+modalOf(doc).querySelector('#rpt-editor-title').value = '未保存条目';
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+check('v142UI: 编辑器脏关闭先确认', modalOf(doc).querySelector('h3').textContent, '放弃未保存的修改？');
+fire(btnByText(modalOf(doc), '继续编辑'), 'click');
+await flush();
+check('v142UI: 编辑器内容保留', modalOf(doc).querySelector('#rpt-editor-title').value, '未保存条目');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '放弃修改'), 'click');
+await flush();
+check('v142UI: 编辑器放弃后关闭', modalOf(doc), null);
+
+// 批量导入三 pane 保留状态
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+mask = modalOf(doc);
+const npcPane = mask.querySelector('[data-pane="npc"]');
+const firstChecked = npcPane.querySelectorAll('.rpt-check-item')
+.map((it) => it.querySelector('input')).find((b) => b.checked);
+check('v142UI: NPC 默认有勾选', !!firstChecked, true);
+firstChecked.checked = false;
+fire(firstChecked, 'change');
+fire(mask.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'paste'), 'click');
+await flush();
+const pasteArea = mask.querySelector('#rpt-paste-names');
+pasteArea.value = '阿甲\n阿乙';
+fire(mask.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'npc'), 'click');
+await flush();
+check('v142UI: 切页签保留 NPC 勾选', firstChecked.checked, false);
+fire(mask.querySelectorAll('.rpt-tab').find((t) => t.dataset.mode === 'paste'), 'click');
+await flush();
+check('v142UI: 切页签保留粘贴文本', pasteArea.value, '阿甲\n阿乙');
+fire(btnByText(mask.querySelector('[data-pane="paste"]'), '取消'), 'click');
+await flush();
+check('v142UI: 粘贴未导入关闭先确认', modalOf(doc).querySelector('h3').textContent, '放弃未保存的修改？');
+fire(btnByText(modalOf(doc), '继续编辑'), 'click');
+await flush();
+pasteArea.value = '';
+fire(btnByText(modalOf(doc).querySelector('[data-pane="paste"]'), '取消'), 'click');
+await flush();
+check('v142UI: 清空粘贴后可关闭导入', modalOf(doc), null);
+
+// 切卡清搜索
+search.value = '甲';
+fire(search, 'input');
+await tick(160);
+check('v142UI: 切卡前搜索生效', titles(), ['甲']);
+eventHandlers.chat_id_changed();
+await flush();
+check('v142UI: 切卡清搜索框', search.value, '');
+check('v142UI: 切卡后列表恢复', titles().length, 3);
+
+// resize 夹回并持久化
+panel.style.left = '1200px';
+panel.style.top = '700px';
+sandbox.innerWidth = 800;
+sandbox.innerHeight = 600;
+fire(doc._root, 'resize');
+await tick(380);
+const savedPos = tables.global['企鹅提词板'].settings.panelPosition;
+check('v142UI: resize 后位置持久化', !!savedPos && savedPos.x <= 372 && savedPos.y <= 292, true);
+
+// 拖动 touchcancel 清理
+const head = panel.querySelector('.rpt-head');
+fire(head, 'mousedown', { clientX: 100, clientY: 100 });
+fire(doc._root, 'mousemove', { clientX: 160, clientY: 140 });
+check('v142UI: 拖动中标记', panel.classList.contains('rpt-dragging'), true);
+fire(doc._root, 'touchcancel');
+check('v142UI: touchcancel 结束拖动', panel.classList.contains('rpt-dragging'), false);
+
+// 悬浮球键盘开关
+const ball = doc.getElementById('rpt-ball');
+check('v142UI: 悬浮球 role button', ball.attrs.role, 'button');
+fire(ball, 'keydown', { key: 'Enter' });
+check('v142UI: 悬浮球回车关闭面板', panel.classList.contains('rpt-hidden'), true);
+fire(ball, 'keydown', { key: 'Enter' });
+await flush(10);
+check('v142UI: 悬浮球回车打开面板', panel.classList.contains('rpt-hidden'), false);
+}
+
+
+/* ---------- v1.4.3 第一批：备份数据安全 ---------- */
+async function v143BackupSafetyScenario() {
+// 通用池读失败：常驻提示 + 手动备份跳过，不覆盖旧备份
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+tavernFiles['penguin-cue-card-backup.json'] = 'GOOD-BACKUP';
+tables.global = { '企鹅提词板': { version: 1, entries: 'bad', importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc, panel } = await bootPanel();
+check('v143读失败: 常驻提示', panel.querySelector('.rpt-notice').textContent.includes('通用池读取失败'), true);
+check('v143读失败: 日志错误计数已刷新', panel.querySelector('[data-act="toggleLogs"]').textContent.includes('日志 ('), true);
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+check('v143读失败: 备份被跳过', uploadLog.length, 0);
+check('v143读失败: 旧备份未被覆盖', tavernFiles['penguin-cue-card-backup.json'], 'GOOD-BACKUP');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+}
+// upload 返回非字符串/假值：按失败处理，不删旧文件、不更新 lastBackupAt
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+tavernFiles['penguin-cue-card-backup-old.json'] = 'OLD';
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {},
+settings: { autoBackup: false, backupFileName: 'penguin-cue-card-backup-old.json', lastBackupAt: 1000 },
+entries: [{ id: 'g1', title: '通用条目', desc: '', content: '甲：“|”' }] } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc, panel } = await bootPanel();
+const origUpload = TavernHelper.uploadTavernFile;
+const returns = [undefined, false, { ok: false }];
+let call = 0;
+TavernHelper.uploadTavernFile = async () => returns[call++];
+try {
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+for (let i = 0; i < 3; i++) {
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+}
+check('v143upload: 三种非法返回都尝试过', call, 3);
+check('v143upload: 旧备份文件未删', tavernFiles['penguin-cue-card-backup-old.json'], 'OLD');
+check('v143upload: lastBackupAt 未更新', tables.global['企鹅提词板'].settings.lastBackupAt, 1000);
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+} finally { TavernHelper.uploadTavernFile = origUpload; }
+}
+// 恢复部分成功后重试：原 prerestore 不被覆盖，另存新名
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false },
+entries: [{ id: 'g1', title: '当前通用', desc: '', content: '甲：“|”' }] } };
+tables.character = { '企鹅提词板': { version: 1, importedWorldbookEntries: {},
+entries: [{ id: 'c1', title: '当前本卡', desc: '', content: '乙：“|”' }] } };
+tavernFiles['penguin-cue-card-backup.json'] = JSON.stringify({
+__企鹅提词板__: true, __企鹅提词板备份__: true, version: 1,
+global: [{ id: 'g2', title: '恢复通用', desc: '', content: '丙：“|”' }],
+card: [{ id: 'c2', title: '恢复本卡', desc: '', content: '丁：“|”' }],
+});
+{
+const { doc, panel } = await bootPanel();
+const origInsert = TavernHelper.insertOrAssignVariables;
+let failCard = true;
+TavernHelper.insertOrAssignVariables = async (vars, opt) => {
+if (failCard && opt && opt.type === 'character') { failCard = false; throw new Error('card save down'); }
+return origInsert(vars, opt);
+};
+try {
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '从备份恢复…'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '确认恢复'), 'click');
+await flush();
+check('v143prerestore: 部分成功后通用已恢复', tables.global['企鹅提词板'].entries.map((e) => e.title), ['恢复通用']);
+const pre1 = JSON.parse(tavernFiles['penguin-cue-card-backup-prerestore.json']);
+check('v143prerestore: 原文件是恢复前数据', pre1.global.map((e) => e.title), ['当前通用']);
+// 重试恢复
+fire(btnByText(modalOf(doc), '从备份恢复…'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '确认恢复'), 'click');
+await flush();
+const pre2 = JSON.parse(tavernFiles['penguin-cue-card-backup-prerestore.json']);
+check('v143prerestore: 重试不覆盖原文件', pre2.global.map((e) => e.title), ['当前通用']);
+check('v143prerestore: 重试另存新名', Object.keys(tavernFiles).some((k) => /^penguin-cue-card-backup-prerestore-\d+\.json$/.test(k)), true);
+check('v143prerestore: 重试恢复成功', tables.character['企鹅提词板'].entries.map((e) => e.title), ['恢复本卡']);
+} finally { TavernHelper.insertOrAssignVariables = origInsert; }
+}
+}
+
+
+/* ---------- v1.4.3 第二批：兼容/混沌/泄漏 ---------- */
+async function v143CompatScenario() {
+// getButtonEvent 返回非字符串：不注册死按钮，走降级入口
+resetData();
+{
+const { doc } = await bootPanel(({ sandbox }) => {
+sandbox.getButtonEvent = () => 42;
+});
+check('v143入口: 非字符串事件名走降级按钮', !!doc.getElementById('rpt-entry'), true);
+}
+// eventOn 异步失败：降级入口出现
+resetData();
+{
+const { doc } = await bootPanel(({ sandbox }) => {
+const orig = sandbox.eventOn;
+sandbox.eventOn = (ev, fn) => {
+if (String(ev).startsWith('btn:')) return Promise.reject(new Error('register down'));
+return orig(ev, fn);
+};
+});
+await flush();
+check('v143入口: eventOn 异步失败降级', !!doc.getElementById('rpt-entry'), true);
+}
+// 版本号非字符串：跳过门禁不拒启动
+resetData();
+{
+const origT = TavernHelper.getTavernVersion;
+const origH = TavernHelper.getTavernHelperVersion;
+TavernHelper.getTavernVersion = () => 118;
+TavernHelper.getTavernHelperVersion = () => ({ v: 4 });
+try {
+const { panel } = await bootPanel();
+check('v143版本: 非字符串版本号不拒启动', !!panel, true);
+} finally {
+TavernHelper.getTavernVersion = origT;
+TavernHelper.getTavernHelperVersion = origH;
+}
+}
+// 扫描部分失败写进汇总，不假报已扫描数
+resetData();
+{
+const origGet = TavernHelper.getWorldbook;
+TavernHelper.getWorldbook = async (name) => {
+if (name === '聊天书') throw new Error('book down');
+return origGet(name);
+};
+try {
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const hint = modalOf(doc).querySelector('.rpt-hint').textContent;
+check('v143扫描: 部分失败汇总', hint.includes('已成功扫描 1 本世界书') && hint.includes('聊天书') && hint.includes('读取失败'), true);
+} finally { TavernHelper.getWorldbook = origGet; }
+}
+// host.confirm 抛错默认取消，不隐藏悬浮球
+resetData();
+tables.global = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc } = await bootPanel(({ sandbox }) => {
+sandbox.confirm = () => { throw new Error('confirm down'); };
+});
+const ball = doc.getElementById('rpt-ball');
+fire(ball, 'contextmenu');
+await flush();
+check('v143悬浮球: confirm 抛错不隐藏', !!doc.getElementById('rpt-ball'), true);
+}
+// getVariables 返回 Promise 且拒绝：不 unhandled、通用池禁写提示
+resetData();
+{
+const origGetVars = TavernHelper.getVariables;
+TavernHelper.getVariables = (opt) => {
+if (opt && opt.type === 'character') return tables.character;
+return Promise.reject(new Error('async vars down'));
+};
+try {
+const { panel } = await bootPanel();
+await flush();
+check('v143变量: Promise 返回有常驻提示', panel.querySelector('.rpt-notice').textContent.includes('通用池读取失败'), true);
+} finally { TavernHelper.getVariables = origGetVars; }
+}
+}
+
+
+/* ---------- v1.4.3 第三批：增量渲染与规模上限 ---------- */
+async function v143PerfScenario() {
+// 1000 条首渲上限 300，空闲分片补齐
+resetData();
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false },
+entries: Array.from({ length: 1000 }, (_, i) => ({ id: 'e' + i, title: '条目' + i, desc: '', content: 'x：“|”' })) } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { panel } = await bootPanel();
+fire(panel.querySelector('[data-pool="global"]'), 'click');
+await flush();
+const rows = () => panel.querySelectorAll('.rpt-item').length;
+check('v143增量: 首渲上限 300', rows(), 300);
+await tick(400);
+check('v143增量: 空闲分片补齐', rows(), 1000);
+}
+// 批量粘贴超限拒绝报数
+resetData();
+tables.global = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const modal = modalOf(doc);
+fire(modal.querySelector('[data-mode="paste"]'), 'click');
+await flush();
+const area = modal.querySelector('.rpt-textarea');
+area.value = Array.from({ length: 5001 }, (_, i) => '名字' + i).join('\n');
+fire(area, 'input');
+check('v143上限: 粘贴超限提示', modal.textContent.includes('5001') && modal.textContent.includes('最多 5000'), true);
+fire(btnByText(modal, '生成条目'), 'click');
+await flush();
+check('v143上限: 粘贴超限不生成', tables.global['企鹅提词板'].entries.length, 0);
+}
+// 导入超长条目拒绝并报数，其余继续
+resetData();
+tables.global = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {}, settings: { autoBackup: false } } };
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+{
+const { doc, panel } = await bootPanel();
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '导入条目…'), 'click');
+await flush();
+modalOf(doc).querySelector('.rpt-textarea').value = JSON.stringify({
+__企鹅提词板__: true, version: 1,
+global: [
+{ id: 'a', title: '正常条目', desc: '', content: '甲：“|”' },
+{ id: 'b', title: '超长条目', desc: '', content: 'x'.repeat(20001) },
+],
+card: [],
+});
+fire(btnByText(modalOf(doc), '下一步'), 'click');
+await flush();
+const confirmMask = modalOf(doc);
+fire(btnByText(confirmMask, '确认导入'), 'click');
+await flush();
+check('v143上限: 超长条目拒绝其余导入', tables.global['企鹅提词板'].entries.map((e) => e.title), ['正常条目']);
+}
+}
+
+
 function report() {
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
 if (fail) {
@@ -1001,6 +1875,18 @@ main()
 .then(v140Scenario)
 .then(v141Scenario)
 .then(lowVersionScenario)
+.then(v142LegacyDirtyScenario)
+.then(v142NoCardBackupScenario)
+.then(v142MutateConcurrencyScenario)
+.then(v142ImportConflictScenario)
+.then(v142AiScenario)
+.then(v142InstanceAndReloadScenario)
+.then(v142GroupWorldbookScenario)
+.then(v142RestoreSettingsFailScenario)
+.then(v142UiScenario)
+.then(v143BackupSafetyScenario)
+.then(v143CompatScenario)
+.then(v143PerfScenario)
 .then(report)
 .catch((e) => {
 console.error('测试驱动出错：', e && e.stack? e.stack: e);

@@ -26,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.1';
+  const SCRIPT_VERSION = '1.4.3';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -76,23 +76,159 @@
     try {
       if (typeof globalThis[name] === 'function') return globalThis[name].bind(globalThis);
     } catch (e) { /* ignore */ }
+    try {
+      const th = globalThis.TavernHelper;
+      if (th && typeof th[name] === 'function') return th[name].bind(th);
+    } catch (e) { /* ignore */ }
     return null;
   };
 
   /* ==================== 纯函数（可测试，见 test/test-parser.js） ==================== */
   /* __TEST_SLICE_START__ */
 
-  /** 版本号比较：a > b 返回 1，a < b 返回 -1，相等返回 0 */
+  /** 版本号比较：a > b 返回 1，a < b 返回 -1，相等返回 0。剥 v 前缀，预发布版小于正式版 */
   function compareVersion(a, b) {
-    const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
-    const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
-    const len = Math.max(pa.length, pb.length);
+    const parse = (v) => {
+      const raw = String(v == null ? '' : v).trim().replace(/^v/i, '');
+      const noBuild = raw.split('+')[0];
+      const dash = noBuild.indexOf('-');
+      const core = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
+      const pre = dash >= 0 ? noBuild.slice(dash + 1) : '';
+      return {
+        nums: core.split('.').map((n) => parseInt(n, 10) || 0),
+        pre: pre ? pre.split('.') : null,
+      };
+    };
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.nums.length, pb.nums.length);
     for (let i = 0; i < len; i++) {
-      const x = pa[i] || 0;
-      const y = pb[i] || 0;
+      const x = pa.nums[i] || 0;
+      const y = pb.nums[i] || 0;
       if (x !== y) return x > y ? 1 : -1;
     }
+    if (!pa.pre && !pb.pre) return 0;
+    if (!pa.pre) return 1;
+    if (!pb.pre) return -1;
+    const plen = Math.max(pa.pre.length, pb.pre.length);
+    for (let i = 0; i < plen; i++) {
+      if (pa.pre[i] === undefined) return -1;
+      if (pb.pre[i] === undefined) return 1;
+      const x = pa.pre[i];
+      const y = pb.pre[i];
+      if (x === y) continue;
+      const xn = /^\d+$/.test(x) ? Number(x) : null;
+      const yn = /^\d+$/.test(y) ? Number(y) : null;
+      if (xn != null && yn != null) return xn > yn ? 1 : -1;
+      if (xn != null) return -1;
+      if (yn != null) return 1;
+      return x < y ? -1 : 1;
+    }
     return 0;
+  }
+
+  // 控制符 / bidi 控制符 / 零宽字符：名字与标题里剥掉（保留 ZWNJ/ZWJ，波斯语与 emoji 合法）
+  const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
+  const INVISIBLE_CONTENT_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
+  function stripInvisible(str, keepNewlineTab) {
+    return String(str == null ? '' : str).replace(keepNewlineTab ? INVISIBLE_CONTENT_RE : INVISIBLE_RE, '');
+  }
+  /** 比较键：NFC + 剥不可见字符 + 折叠内部空白 + case-fold（显示名保留原文） */
+  function compareKey(str) {
+    return stripInvisible(String(str == null ? '' : str).normalize('NFC'))
+      .replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+  /** 搜索键：在比较键基础上再做 NFKC 全角折叠（只用于搜索，不用于去重） */
+  function searchKey(str) {
+    return stripInvisible(String(str == null ? '' : str).normalize('NFKC'))
+      .replace(/[\u200c\u200d]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+  let graphemeSegmenter = null;
+  let graphemeSegmenterTried = false;
+  /** 把下标吸附到字素簇边界（向前吸附：光标不落在代理对/ZWJ/组合符中间） */
+  function snapGraphemeBoundary(text, index) {
+    const str = String(text == null ? '' : text);
+    let i = Math.min(Math.max(Math.floor(Number(index) || 0), 0), str.length);
+    if (i <= 0 || i >= str.length) return i;
+    if (!graphemeSegmenterTried) {
+      graphemeSegmenterTried = true;
+      try {
+        if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+          graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+        }
+      } catch (e) { graphemeSegmenter = null; }
+    }
+    if (graphemeSegmenter) {
+      try {
+        for (const seg of graphemeSegmenter.segment(str)) {
+          const end = seg.index + seg.segment.length;
+          if (i > seg.index && i < end) return end;
+          if (seg.index >= i) break;
+        }
+        return i;
+      } catch (e) { /* 落到手写规则 */ }
+    }
+    // 手写基本规则：代理对、组合符、变体选择符、emoji 修饰符、ZWJ 链、区域指示符对
+    const cpAt = (pos) => {
+      const hi = str.charCodeAt(pos);
+      if (hi >= 0xd800 && hi <= 0xdbff && pos + 1 < str.length) {
+        const lo = str.charCodeAt(pos + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) return { cp: 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00), len: 2 };
+      }
+      return { cp: hi, len: 1 };
+    };
+    let guard = 0;
+    while (i > 0 && i < str.length && guard++ < 64) {
+      const prevCode = str.charCodeAt(i - 1);
+      const next = cpAt(i);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff && next.cp >= 0xdc00 && next.cp <= 0xdfff) { i++; continue; }
+      if (prevCode === 0x200d) { i += next.len; continue; }
+      if (next.cp === 0x200d) { i += 1; continue; }
+      if ((next.cp >= 0x0300 && next.cp <= 0x036f) || (next.cp >= 0xfe00 && next.cp <= 0xfe0f)
+        || (next.cp >= 0x1f3fb && next.cp <= 0x1f3ff) || next.cp === 0x20e3) { i += next.len; continue; }
+      if (next.cp >= 0x1f1e6 && next.cp <= 0x1f1ff) {
+        // 区域指示符成对：前面已有奇数个时当前与前一个是一对
+        let count = 0; let pos = i;
+        while (pos >= 2) {
+          const c = cpAt(pos - 2);
+          if (c.cp >= 0x1f1e6 && c.cp <= 0x1f1ff && c.len === 2) { count++; pos -= 2; } else break;
+        }
+        if (count % 2 === 1) { i += next.len; continue; }
+      }
+      break;
+    }
+    return i;
+  }
+  /** 向后吸附到字素边界（选区起点用，宁可多选整个字素也不切开） */
+  function snapGraphemeBoundaryBack(text, index) {
+    const str = String(text == null ? '' : text);
+    let i = Math.min(Math.max(Math.floor(Number(index) || 0), 0), str.length);
+    if (i <= 0 || i >= str.length) return i;
+    const fwd = snapGraphemeBoundary(str, i);
+    if (fwd === i) return i;
+    if (graphemeSegmenter) {
+      try {
+        for (const seg of graphemeSegmenter.segment(str)) {
+          if (i > seg.index && i < seg.index + seg.segment.length) return seg.index;
+        }
+      } catch (e) { /* 落到手写规则 */ }
+    }
+    // 手写：只要簇还向左延伸（右边是组合符/ZWJ/低代理，或左边是 ZWJ/高代理）就回退
+    let start = i;
+    let guard = 0;
+    while (start > 0 && guard++ < 128) {
+      const prevCode = str.charCodeAt(start - 1);
+      const nextCode = str.charCodeAt(start);
+      const extendsLeft = prevCode === 0x200d
+        || (prevCode >= 0xd800 && prevCode <= 0xdbff)
+        || (nextCode >= 0x0300 && nextCode <= 0x036f)
+        || (nextCode >= 0xfe00 && nextCode <= 0xfe0f)
+        || nextCode === 0x200d || nextCode === 0x20e3
+        || (nextCode >= 0xdc00 && nextCode <= 0xdfff);
+      if (!extendsLeft) break;
+      start--;
+    }
+    return start;
   }
 
   /**
@@ -102,7 +238,7 @@
    * @returns {{text: string, cursor: number}}
    */
   function parseContent(text) {
-    const src = String(text == null ? '' : text);
+    const src = String(text == null ? '' : text).replace(/\r\n?/g, '\n');
     let out = '';
     let cursor = -1;
     for (let i = 0; i < src.length; i++) {
@@ -123,7 +259,7 @@
       out += ch;
     }
     if (cursor < 0) cursor = out.length;
-    return { text: out, cursor };
+    return { text: out, cursor: snapGraphemeBoundary(out, cursor) };
   }
 
   /**
@@ -138,8 +274,8 @@
    * @returns {{value: string, cursor: number}}
    */
   function buildInjectedValue(oldValue, selStart, selEnd, injectText, injectCursor, mode, separator) {
-    const old = String(oldValue == null ? '' : oldValue);
-    const text = String(injectText == null ? '' : injectText);
+    const old = String(oldValue == null ? '' : oldValue).replace(/\r\n?/g, '\n');
+    const text = String(injectText == null ? '' : injectText).replace(/\r\n?/g, '\n');
     let next;
     let base;
 
@@ -147,26 +283,48 @@
       next = text;
       base = 0;
     } else if (mode === 'cursor') {
-      const s = clamp(selStart == null ? old.length : selStart, 0, old.length);
-      const e = clamp(selEnd == null ? s : selEnd, s, old.length);
+      const rawS = Number(selStart);
+      const rawE = Number(selEnd);
+      const s = snapGraphemeBoundaryBack(old,
+        clamp(Number.isFinite(rawS) ? Math.floor(rawS) : old.length, 0, old.length));
+      const e = snapGraphemeBoundary(old,
+        clamp(Number.isFinite(rawE) ? Math.floor(rawE) : old.length, s, old.length));
       next = old.slice(0, s) + text + old.slice(e);
       base = s;
     } else {
-      // append：输入框空则直接填，非空则清理末尾空白后用分隔符接上
+      // append 不吞尾空白：none 原样接；space 仅草稿不以空白结尾时补；
+      // newline 最多把尾随换行序列归一成一个，其余尾空白保留
       if (!old) {
         next = text;
         base = 0;
+      } else if (separator === '') {
+        next = old + text;
+        base = old.length;
+      } else if (separator === ' ') {
+        const sep = /\s$/.test(old) ? '' : ' ';
+        next = old + sep + text;
+        base = old.length + sep.length;
       } else {
-        const trimmed = old.replace(/\s+$/, '');
-        const sep = trimmed ? (typeof separator === 'string' ? separator : '\n') : '';
-        next = trimmed + sep + text;
-        base = trimmed.length + sep.length;
+        const sep = typeof separator === 'string' && separator ? separator : '\n';
+        if (sep === '\n') {
+          const normalized = old.replace(/(?:[ \t]*\n)+[ \t]*$/, '\n');
+          if (normalized.endsWith('\n')) {
+            next = normalized + text;
+            base = normalized.length;
+          } else {
+            next = old + '\n' + text;
+            base = old.length + 1;
+          }
+        } else {
+          next = old + sep + text;
+          base = old.length + sep.length;
+        }
       }
     }
 
-    let cursor = base + (Number.isFinite(injectCursor) ? injectCursor : text.length);
-    if (cursor < 0) cursor = 0;
-    if (cursor > next.length) cursor = next.length;
+    const rawCursor = Number(injectCursor);
+    const rel = Number.isFinite(rawCursor) ? Math.floor(rawCursor) : text.length;
+    const cursor = snapGraphemeBoundary(next, clamp(base + rel, base, base + text.length));
     return { value: next, cursor };
   }
 
@@ -175,7 +333,8 @@
     // 反斜杠和竖线都要转义，否则标题里的这些字符会被 parseContent 当成转义序列
     const safe = String(title == null ? '' : title)
       .replace(/\\/g, '\\\\')
-      .replace(/\|/g, '\\|');
+      .replace(/\|/g, '\\|')
+      .replace(/\{\{\s*(?:char|user)\s*\}\}/gi, '\\$&');
     return `${safe}：“${CURSOR_MARK}”`;
   }
 
@@ -189,39 +348,64 @@
     return `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   }
 
+  /** 条目 source 白名单重建：未知键不保留，数组/对象深拷贝 */
+  function sanitizeEntrySource(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    for (const k of ['type', 'worldbook', 'entryName', 'libraryTitle']) {
+      if (typeof raw[k] === 'string' && raw[k]) out[k] = sliceSafe(stripInvisible(raw[k]), 200);
+    }
+    if (raw.npc === true) out.npc = true;
+    if (Array.isArray(raw.npcSources)) {
+      out.npcSources = raw.npcSources.filter((x) => ['worldbook', 'greeting', 'chat', 'ai', 'npc', 'library'].includes(x));
+    }
+    if (Number.isFinite(raw.firstMessageId) && raw.firstMessageId >= 0) {
+      out.firstMessageId = Math.floor(raw.firstMessageId);
+    }
+    return Object.keys(out).length ? out : null;
+  }
+
   /** 把任意来源的数据规整成合法条目 */
   function normalizeEntry(raw) {
     const r = raw && typeof raw === 'object' ? raw : {};
     const now = Date.now();
     return {
       id: typeof r.id === 'string' && r.id ? r.id : newId(),
-      title: typeof r.title === 'string' ? r.title : '',
-      desc: typeof r.desc === 'string' ? r.desc : '',
-      content: typeof r.content === 'string' ? r.content : '',
+      title: typeof r.title === 'string' ? stripInvisible(r.title) : '',
+      desc: typeof r.desc === 'string' ? stripInvisible(r.desc) : '',
+      content: typeof r.content === 'string' ? stripInvisible(r.content, true) : '',
       // 脏数据兜底：负数/小数次数、未来到离谱的时间戳都会让排序失真，一律夹回合理范围
-      useCount: Number.isFinite(r.useCount) ? Math.max(0, Math.floor(r.useCount)) : 0,
+      useCount: Number.isFinite(r.useCount) ? Math.min(1000000000, Math.max(0, Math.floor(r.useCount))) : 0,
       lastUsedAt: Number.isFinite(r.lastUsedAt) && r.lastUsedAt > 0 && r.lastUsedAt <= now + 86400000
         ? r.lastUsedAt : 0,
       // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组；分组名截到 30 字防 chips 撑爆面板
       pinned: r.pinned === true,
-      group: typeof r.group === 'string' ? r.group.trim().slice(0, 30) : '',
-      createdAt: Number.isFinite(r.createdAt) ? r.createdAt : now,
-      updatedAt: Number.isFinite(r.updatedAt) ? r.updatedAt : now,
-      source: r.source && typeof r.source === 'object' ? r.source : null,
+      group: typeof r.group === 'string' ? sliceSafe(stripInvisible(r.group).trim(), 30) : '',
+      createdAt: Number.isFinite(r.createdAt) && r.createdAt > 0 && r.createdAt <= now + 86400000 ? r.createdAt : now,
+      updatedAt: Number.isFinite(r.updatedAt) && r.updatedAt > 0 && r.updatedAt <= now + 86400000 ? r.updatedAt : now,
+      source: sanitizeEntrySource(r.source),
     };
+  }
+
+  /** 池内重复 id 去重：后出现条目重新生成 id（原地改并返回同一数组） */
+  function dedupeEntryIds(entries) {
+    const seen = new Set();
+    for (const e of Array.isArray(entries) ? entries : []) {
+      if (!e || typeof e !== 'object') continue;
+      if (typeof e.id !== 'string' || !e.id || seen.has(e.id)) e.id = newId();
+      seen.add(e.id);
+    }
+    return entries;
   }
 
   /** 按关键词过滤条目（标题 + 描述 + 分组，忽略大小写） */
   function filterEntries(entries, keyword) {
-    const kw = String(keyword == null ? '' : keyword).trim().toLowerCase();
+    const kw = searchKey(keyword);
     const list = Array.isArray(entries) ? entries : [];
     if (!kw) return list.slice();
-    return list.filter((e) => {
-      const t = String(e && e.title ? e.title : '').toLowerCase();
-      const d = String(e && e.desc ? e.desc : '').toLowerCase();
-      const g = String(e && e.group ? e.group : '').toLowerCase();
-      return t.includes(kw) || d.includes(kw) || g.includes(kw);
-    });
+    return list.filter((e) => searchKey(e && e.title).includes(kw)
+      || searchKey(e && e.desc).includes(kw)
+      || searchKey(e && e.group).includes(kw));
   }
 
   /**
@@ -251,12 +435,12 @@
 
   /** 池子里出现过的分组名（去重、按拼音序），未分组不算一个分组 */
   function entryGroups(entries) {
-    const seen = new Set();
+    const seen = new Map();
     for (const e of Array.isArray(entries) ? entries : []) {
-      const g = e && typeof e.group === 'string' ? e.group.trim() : '';
-      if (g) seen.add(g);
+      const g = e && typeof e.group === 'string' ? stripInvisible(e.group).trim() : '';
+      if (g && !seen.has(compareKey(g))) seen.set(compareKey(g), g);
     }
-    return [...seen].sort((a, b) => a.localeCompare(b, 'zh'));
+    return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh'));
   }
 
   /**
@@ -265,9 +449,10 @@
   function filterByGroup(entries, groupFilter) {
     const list = Array.isArray(entries) ? entries : [];
     if (groupFilter == null) return list.slice();
+    const want = compareKey(groupFilter);
     return list.filter((e) => {
       const g = e && typeof e.group === 'string' ? e.group.trim() : '';
-      return g === groupFilter;
+      return compareKey(g) === want;
     });
   }
 
@@ -284,13 +469,15 @@
     // 先切成「字面段 / 占位符段」再拼：光标位置只跟原坐标比，
     // 避免多个占位符时前一个的展开位移污染后一个的判断（v1.4.0 的 bug）
     const segs = [];
-    const re = /\{\{\s*(char|user)\s*\}\}/gi;
+    const re = /\\?\{\{\s*(char|user)\s*\}\}/gi;
     let last = 0;
     let m;
     while ((m = re.exec(src))) {
       if (m.index > last) segs.push({ start: last, end: m.index, text: src.slice(last, m.index), rep: false });
       const key = m[1].toLowerCase();
-      const value = typeof map[key] === 'string' && map[key] ? map[key] : null;
+      const escaped = m[0].startsWith('\\');
+      const value = escaped ? m[0].slice(1)
+        : (typeof map[key] === 'string' && map[key] ? map[key] : null);
       if (value == null && !missing.includes(key)) missing.push(key);
       segs.push({
         start: m.index,
@@ -313,7 +500,7 @@
       out += seg.text;
     }
     if (cur == null) cur = out.length;
-    return { text: out, cursor: cur, missing };
+    return { text: out, cursor: snapGraphemeBoundary(out, cur), missing };
   }
 
   /** 截断字符串但不切坏代理对（emoji 被切一半会变成乱码发给模型） */
@@ -333,34 +520,92 @@
    * 结果统一过人名判定与去重，最多 50 个。
    */
   function parseAiNpcNames(text) {
-    const src = String(text == null ? '' : text);
-    let items = null;
-    // 逐个尝试每个 [...] 段（非贪婪）：解释文字里再出现方括号时，
-    // 贪婪匹配会把整段吞掉导致解析失败、名字全丢（v1.4.0 的 bug）
-    const bracketRe = /\[[\s\S]*?\]/g;
-    let bracket;
-    while (!items && (bracket = bracketRe.exec(src))) {
+    const src = sliceSafe(String(text == null ? '' : text), 20000);
+    // 收集所有可解析的 [...] 段再择优：解释文字里的 [2]、思考段的假名
+    // 不应抢在真正的 JSON 数组前面。括号配平要尊重字符串与转义，
+    // 名字里带 ] 也不会把整段截断；尝试次数有界，'[' 洪水不卡死。
+    const extractNames = (items, depth) => {
+      const names = [];
+      if (!Array.isArray(items) || depth > 4) return names;
+      for (const raw of items) {
+        if (typeof raw === 'string') names.push(raw);
+        else if (Array.isArray(raw)) names.push(...extractNames(raw, depth + 1));
+        else if (raw && typeof raw === 'object') {
+          // 对象数组只取 name/title，aliases 数组里的别名不算独立候选
+          if (typeof raw.name === 'string') names.push(raw.name);
+          else if (typeof raw.title === 'string') names.push(raw.title);
+        }
+      }
+      return names;
+    };
+    const scoreSegment = (parsed, pos) => {
+      const rawNames = extractNames(parsed, 0);
+      if (!rawNames.length) return null;
+      let valid = 0;
+      const seen = new Set();
+      for (const raw of rawNames) {
+        const name = normalizeNpcName(raw);
+        if (!name || seen.has(npcCompareKey(name))) continue;
+        if (isLikelyPersonName(name, true)) { valid++; seen.add(npcCompareKey(name)); }
+      }
+      if (!valid) return null;
+      const objectBonus = parsed.some((x) => x && typeof x === 'object' && !Array.isArray(x)) ? 2 : 0;
+      const fenceBonus = src.slice(Math.max(0, pos - 12), pos).includes('```') ? 3 : 0;
+      // 真结果通常在解释/思考之后：位置只作小权重，同分时靠后者胜
+      const posBonus = src.length ? (pos / src.length) * 2 : 0;
+      return {
+        rawNames,
+        score: valid * 10 + (valid / rawNames.length) * 5 + objectBonus + fenceBonus + posBonus,
+      };
+    };
+    let best = null;
+    let attempts = 0;
+    for (let i = 0; i < src.length && attempts < 100; i++) {
+      if (src[i] !== '[') continue;
+      attempts++;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      let endPos = -1;
+      for (let j = i; j < src.length; j++) {
+        const ch = src[j];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') inString = false;
+          continue;
+        }
+        if (ch === '"') inString = true;
+        else if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) { endPos = j; break; }
+        }
+      }
+      if (endPos < 0) continue;
+      let parsed = null;
       try {
-        // 容忍尾随逗号 ["徐渭",]
-        const parsed = JSON.parse(bracket[0].replace(/,\s*\]$/, ']'));
-        if (Array.isArray(parsed) && parsed.length) items = parsed;
-      } catch (e) { /* 试下一个方括号段 */ }
+        parsed = JSON.parse(src.slice(i, endPos + 1).replace(/,\s*\]/g, ']'));
+      } catch (e) { continue; }
+      if (!Array.isArray(parsed) || !parsed.length) continue;
+      const scored = scoreSegment(parsed, i);
+      if (scored && (!best || scored.score >= best.score)) best = scored;
     }
+    let items = best ? best.rawNames : null;
     if (!items) {
       items = src.split(/[\n,，、;；]+/)
-        .map((s) => s.replace(/^[\s\-*•\d.、)）"“”'‘’「」【】]+|[\s"“”'‘’「」【】]+$/g, '').trim())
+        .map((x) => x.replace(/^[\s\-*•\d.、)）"“”'‘’「」【】]+|[\s"“”'‘’「」【】]+$/g, '').trim())
         .filter(Boolean);
     }
     const out = [];
     const seen = new Set();
-    for (let raw of items) {
-      // 模型可能返回对象数组 [{"name":"徐渭"}]，取 name/title 字段
-      if (raw && typeof raw === 'object') raw = raw.name || raw.title || '';
+    for (const raw of items) {
       if (typeof raw !== 'string') continue;
       const name = normalizeNpcName(raw);
-      if (!name || seen.has(name)) continue;
+      const key = npcCompareKey(name);
+      if (!name || seen.has(key)) continue;
       if (!isLikelyPersonName(name, true)) continue;
-      seen.add(name);
+      seen.add(key);
       out.push(name);
       if (out.length >= 50) break;
     }
@@ -385,6 +630,18 @@
 
   /** 字符串 → UTF-8 base64（uploadTavernFile 要 base64，中文必须先按 UTF-8 编码） */
   function utf8ToBase64(str) {
+    const input = String(str == null ? '' : str);
+    // 快速路径：TextEncoder（落单代理同样变 U+FFFD）+ 分块 btoa
+    try {
+      if (typeof TextEncoder === 'function' && typeof btoa === 'function') {
+        const bytes = new TextEncoder().encode(input);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(binary);
+      }
+    } catch (e) { /* 落到手写兜底 */ }
     const bytes = [];
     const s = String(str == null ? '' : str);
     for (let i = 0; i < s.length; i++) {
@@ -420,6 +677,55 @@
   }
 
   /**
+   * importedWorldbookEntries 安全化：返回 null 原型对象，世界书名是
+   * __proto__/constructor/toString 也不抛错、不污染原型；值只留字符串数组。
+   * 落盘 JSON 结构不变。
+   */
+  function sanitizeImportedWorldbookEntries(raw) {
+    const out = Object.create(null);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const k of Object.keys(raw)) {
+      const v = raw[k];
+      if (!Array.isArray(v)) continue;
+      const names = [];
+      const seen = new Set();
+      for (const n of v) {
+        if (typeof n !== 'string' || !n) continue;
+        const key = compareKey(n);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        names.push(n);
+      }
+      out[k] = names;
+    }
+    return out;
+  }
+
+  /** 给某个池记一笔世界书导入记录（危险世界书名安全） */
+  function addImportedWorldbookEntry(store, worldbook, entryName) {
+    if (!store || typeof worldbook !== 'string' || !worldbook || typeof entryName !== 'string' || !entryName) return;
+    if (!store.importedWorldbookEntries || typeof store.importedWorldbookEntries !== 'object'
+      || Object.getPrototypeOf(store.importedWorldbookEntries) !== null) {
+      store.importedWorldbookEntries = sanitizeImportedWorldbookEntries(store.importedWorldbookEntries);
+    }
+    const imp = store.importedWorldbookEntries;
+    if (!Array.isArray(imp[worldbook])) imp[worldbook] = [];
+    if (!imp[worldbook].some((n) => compareKey(n) === compareKey(entryName))) imp[worldbook].push(entryName);
+  }
+
+  /** 备份文件名校验（与 sanitizeSettings 同等）：不带路径的 .json */
+  function validBackupFileName(name) {
+    return typeof name === 'string' && !!name && !/[/\\]/.test(name)
+      && !name.includes('..') && /\.json$/i.test(name);
+  }
+
+  /** 是否本脚本自己的备份文件名（只删这类文件） */
+  function isOwnBackupFileName(name) {
+    return validBackupFileName(name)
+      && /^penguin-cue-card-backup(?:[-_ .][A-Za-z0-9._ ()-]+)?\.json$/i.test(name);
+  }
+
+  /**
    * 拼自动备份的 JSON 内容。global/card 是条目数组（与导出格式兼容，
    * 备份文件也能走「导入条目」手动导入）；另带设置与世界书导入记录，
    * 恢复时整池替换用得上。card 为 null 表示备份时没有打开角色卡。
@@ -437,8 +743,8 @@
       global: Array.isArray(o.globalEntries) ? o.globalEntries : [],
       card: Array.isArray(o.cardEntries) ? o.cardEntries : null,
       importedWorldbookEntries: {
-        global: (o.globalImported && typeof o.globalImported === 'object') ? o.globalImported : {},
-        card: (o.cardImported && typeof o.cardImported === 'object') ? o.cardImported : {},
+        global: sanitizeImportedWorldbookEntries(o.globalImported),
+        card: sanitizeImportedWorldbookEntries(o.cardImported),
       },
       settings: (o.settings && typeof o.settings === 'object') ? o.settings : null,
     };
@@ -455,29 +761,47 @@
     const imported = isPlainObject(data.importedWorldbookEntries)
       ? {
         global: isPlainObject(data.importedWorldbookEntries.global)
-          ? data.importedWorldbookEntries.global : null,
+          ? sanitizeImportedWorldbookEntries(data.importedWorldbookEntries.global) : null,
         card: isPlainObject(data.importedWorldbookEntries.card)
-          ? data.importedWorldbookEntries.card : null,
+          ? sanitizeImportedWorldbookEntries(data.importedWorldbookEntries.card) : null,
       }
       : null;
     return {
       backedUpAt: typeof data.backedUpAt === 'string' ? data.backedUpAt : '',
       cardName: typeof data.cardName === 'string' ? data.cardName : '',
-      global: Array.isArray(data.global) ? data.global.map(normalizeEntry) : null,
-      card: Array.isArray(data.card) ? data.card.map(normalizeEntry) : null,
+      global: Array.isArray(data.global) ? dedupeEntryIds(data.global.map(normalizeEntry)) : null,
+      card: Array.isArray(data.card) ? dedupeEntryIds(data.card.map(normalizeEntry)) : null,
       importedWorldbookEntries: imported,
       settings: isPlainObject(data.settings) ? data.settings : null,
     };
   }
 
+  /**
+   * 标题分配器：调用方持一个分配器批量分配，内部 Set + per-base 计数，
+   * 同名批量导入不再 O(n²)。比较走 compareKey（NFC/零宽/case-fold）。
+   */
+  function createTitleAllocator(existingTitles) {
+    const used = new Set();
+    for (const t of existingTitles || []) used.add(compareKey(t));
+    const nextByBase = new Map();
+    const allocate = (base) => {
+      const name = stripInvisible(String(base == null ? '' : base)).trim() || '未命名';
+      const key = compareKey(name);
+      if (!used.has(key)) { used.add(key); return name; }
+      let i = nextByBase.get(key) || 2;
+      while (used.has(compareKey(`${name} ${i}`))) i++;
+      const title = `${name} ${i}`;
+      used.add(compareKey(title));
+      nextByBase.set(key, i + 1);
+      return title;
+    };
+    allocate.add = (title) => { used.add(compareKey(title)); };
+    return allocate;
+  }
+
   /** 在已有标题集合里生成一个不重名的标题（重名则追加 2、3、4…） */
   function uniqueTitle(base, existingTitles) {
-    const name = String(base == null ? '' : base).trim() || '未命名';
-    const used = new Set((existingTitles || []).map((t) => String(t)));
-    if (!used.has(name)) return name;
-    let i = 2;
-    while (used.has(`${name} ${i}`)) i++;
-    return `${name} ${i}`;
+    return createTitleAllocator(existingTitles)(base);
   }
 
   /**
@@ -485,15 +809,15 @@
    * 已导入过的按名字跳过；keyword 同时匹配条目名与内容摘要。
    */
   function worldbookCandidates(wbEntries, importedNames, keyword) {
-    const imported = new Set((importedNames || []).map((n) => String(n)));
-    const kw = String(keyword == null ? '' : keyword).trim().toLowerCase();
+    const imported = new Set((importedNames || []).map((n) => compareKey(n)));
+    const kw = searchKey(keyword);
     const out = [];
     for (const e of Array.isArray(wbEntries) ? wbEntries : []) {
       if (!e) continue;
       const name = String(e.name == null ? '' : e.name).trim();
-      if (!name || imported.has(name)) continue;
-      const preview = String(e.content == null ? '' : e.content).replace(/\s+/g, ' ').trim().slice(0, 60);
-      if (kw && !name.toLowerCase().includes(kw) && !preview.toLowerCase().includes(kw)) continue;
+      if (!name || imported.has(compareKey(name))) continue;
+      const preview = sliceSafe(String(e.content == null ? '' : e.content).replace(/\s+/g, ' ').trim(), 60);
+      if (kw && !searchKey(name).includes(kw) && !searchKey(preview).includes(kw)) continue;
       out.push({ name, preview, enabled: e.enabled !== false });
     }
     out.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
@@ -504,43 +828,58 @@
 
   // 说话人标签里出现、但不是人名的词：代词、泛称、叙事标记（强弱标签都拦）
   const NPC_STOPWORDS = new Set([
-    '他', '她', '它', '我', '你', '您', '我们', '你们', '他们', '她们', '自己', '对方', '有人', '此人',
-    '那人', '这人', '众人', '人群', '角色', '人物', '主角', '配角', '反派', '男主', '女主',
-    '时间', '地点', '场景', '旁白', '系统', '系统提示', '提示', '提示音', '警告', '注意',
-    '作者', '读者', '镜头', '画面', '背景', '音乐', '音效', '内心', '心声', '备注', '说明',
-    '规则', '设定', '世界', '任务', '奖励', '状态', '属性', '技能', '效果',
-    // 状态栏类标签（好感度：+5 这类行不是台词）
-    '好感度', '心情', '体力', '金钱', '位置', '当前', '日期', '天气', '温度', '等级',
-    '经验', '生命', '魔法', '饱腹', '精力', '理智', '魅力', '智力', '力量', '敏捷',
-    '防御', '攻击', '速度', '幸运', '声望', '关系', '阶段', '进度', '目标', '评价',
-    '金币', '好感', '亲密度', '忠诚度', '黑化值', '经验值', '生命值', '体力值', '饱食度',
-    'NPC', 'AI', 'OS', 'PS', 'HP', 'MP',
-    // 资料卡/状态表的其余字段标签（年龄、性别这类人物字段跟着 NPC_PERSON_SIGNALS 走）
-    '姓名', '名字', '种族', '阵营', '称号', '武器', '装备',
+      '他', '她', '它', '我', '你', '您', '我们', '你们', '他们', '她们', '自己', '对方', '有人', '此人',
+      '那人', '这人', '众人', '人群', '角色', '人物', '主角', '配角', '反派', '男主', '女主',
+      '时间', '地点', '场景', '旁白', '叙述者', '系统', '系统提示', '系统公告', '提示', '提示音', '警告', '注意',
+      '作者', '读者', '镜头', '画面', '背景', '音乐', '音效', '内心', '心声', '备注', '说明',
+      '规则', '设定', '世界', '任务', '奖励', '状态', '属性', '技能', '效果',
+      // 状态栏/资料卡字段标签（好感度：+5、攻击力：10 这类行不是台词）
+      '好感度', '心情', '体力', '金钱', '位置', '当前', '日期', '天气', '温度', '等级',
+      '经验', '生命', '魔法', '饱腹', '精力', '理智', '魅力', '智力', '力量', '敏捷',
+      '防御', '攻击', '攻击力', '防御力', '血量', '蓝量', '速度', '幸运', '声望', '关系', '阶段', '进度', '目标', '评价',
+      '金币', '好感', '亲密度', '忠诚度', '黑化值', '经验值', '生命值', '魔法值', '体力值', '饱食度',
+      '任务进度', '任务状态', '完成进度', '当前状态', '角色状态', '所在位置', '技能等级', '关系状态',
+      '年龄', '性别', '身高', '体重', '外貌', '性格', '身份', '职业', '种族', '阵营', '称号', '武器', '装备',
+      '姓名', '名字', '生日', '出身', '爱好', '弱点', '动机', '容貌', '气质', '身世',
+      // 英文状态/资料字段（比较时大小写不敏感）
+      'NPC', 'AI', 'OS', 'PS', 'HP', 'MP', 'Narrator', 'System', 'Assistant',
+      'Age', 'Name', 'Gender', 'Level', 'Status', 'Health', 'Mana', 'Experience',
+      'Class', 'Race', 'Occupation', 'Personality', 'Appearance', 'Background',
+      'Relationship', 'Location', 'Quest', 'Objective', 'Mood', 'Affection',
+      'Favorability', 'Height', 'Weight', 'Birthday', 'Hobbies', 'Likes', 'Dislikes',
+  ]);
+  const NPC_STOPWORDS_LOWER = new Set([...NPC_STOPWORDS].map((w) => w.toLowerCase()));
+  // 「人名+字段」后缀：徐渭好感度 / 徐渭年龄 是状态栏，不是说话人
+  const NPC_FIELD_SUFFIXES = [
+    '好感度', '亲密度', '忠诚度', '攻击力', '防御力', '生命值', '魔法值', '经验值',
+    '任务进度', '年龄', '心情', '体力', '血量', '等级', '状态', '进度', '位置', '关系',
+  ];
+  // 中文常见词作名字时正文提及不计数（平安/希望满篇都是，计了全是噪声）
+  const NPC_COMMON_WORD_NAMES = new Set([
+      '平安', '幸福', '健康', '快乐', '希望', '自由', '光明', '未来', '胜利', '成功',
+      '美丽', '勇敢', '智慧', '力量', '梦想', '青春', '阳光', '温暖', '安宁', '吉祥',
   ]);
 
-  // 职业/身份泛称：弱标签（裸「名：“」）拦下，强标签（【掌柜】）放行——
-  // 明确用方括号标出来的掌柜、小二就是可用的提词条目
+  // 职业/身份泛称：弱标签（裸「名：“」）拦下，强标签放行
   const NPC_SOFT_STOPWORDS = new Set([
-    '男人', '女人', '少年', '少女', '老者', '老妇', '青年',
-    '旁人', '路人', '侍卫', '士兵', '掌柜', '小二', '店员', '服务员', '司机', '医生', '护士',
+      '男人', '女人', '少年', '少女', '老者', '老妇', '青年',
+      '旁人', '路人', '侍卫', '士兵', '掌柜', '小二', '店员', '服务员', '司机', '医生', '护士',
+      '老板', '老板娘', '剑客', '书生', '侠客', '姑娘', '公子', '先生', '小姐',
+  ]);
+  const NPC_SOFT_LOWER = new Set([...NPC_SOFT_STOPWORDS].map((w) => w.toLowerCase()));
+  // 开头括号段的已知分类词（NPC 前缀类）；不在表里的括号段不乱删
+  const NPC_CATEGORY_WORDS = new Set([
+      'NPC', '角色', '人物', '配角', '登场人物', '主角', '反派', '路人', 'npc',
   ]);
 
-  // 世界书条目里常见的人物设定信号
+  // 世界书条目里常见的人物设定信号（按字段/分句形态匹配，不裸子串）
   const NPC_PERSON_SIGNALS = [
     '年龄', '性别', '身高', '外貌', '长相', '头发', '眼睛', '声音', '性格', '脾气',
     '身份', '职业', '穿着', '衣着', '关系', '好感', '称呼', '口头禅', '习惯', '爱好',
     '出身', '经历', '擅长', '弱点', '目标', '动机', '容貌', '气质', '身世',
-    // 英文/YAML 格式的人物卡字段
-    'age:', 'gender:', 'personality', 'appearance', 'occupation', 'height:', 'hair:',
-    'eyes:', 'voice:', 'background:', 'relationship', 'hobbies', 'likes:', 'dislikes:',
+    'age', 'gender', 'personality', 'appearance', 'occupation', 'height', 'hair',
+    'eyes', 'voice', 'background', 'relationship', 'hobbies', 'likes', 'dislikes',
   ];
-
-  // 这些字段在世界书条目里是"像人物"的信号；落到聊天正文里却是资料卡/状态表的标签
-  // （「年龄：二十一」「性格：冷漠」），不是说话人。跟着同一份清单走，免得两处各记各的
-  for (const label of NPC_PERSON_SIGNALS) {
-    if (/^[\u3400-\u9fff]+$/.test(label)) NPC_STOPWORDS.add(label);
-  }
 
   // 更像地点 / 物品 / 组织 / 规则条目的信号
   const NPC_NEGATIVE_SIGNALS = [
@@ -550,378 +889,812 @@
     '食物', '商店', '任务奖励', '历史事件',
   ];
 
-  /** 把各种来源的名字规整成可比较的形式：去括号段、去「NPC-」这类前缀、去设定/敬称后缀、去尾标点 */
+  /** 比较键：NFC + 剥不可见字符 + 折叠内部空白 + case-fold；显示名保留原文 */
+  function npcCompareKey(name) {
+    return compareKey(name);
+  }
+  // 人名至少含一个字母或数字（纯标点/emoji 不是人名）；\p 不可用时退回常见范围
+  let PERSON_CHAR_RE = /[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+  let MULTIWORD_NAME_RE = null;
+  try {
+    PERSON_CHAR_RE = new RegExp('[\\p{L}\\p{N}]', 'u');
+    // 多词非 ASCII 人名（阿拉伯/希伯来/带重音拉丁/西里尔/希腊等）：每词以字母开头，
+    // 只含字母/组合符/撇号/连字符/点；汉字假名多词不放行（叙事句误报面太大）
+    const word = "[\\p{Script=Latin}\\p{Script=Arabic}\\p{Script=Hebrew}\\p{Script=Cyrillic}\\p{Script=Greek}\\p{Script=Armenian}\\p{Script=Georgian}][\\p{L}\\p{M}'’.-]*";
+    MULTIWORD_NAME_RE = new RegExp(`^${word}(?: ${word}){1,4}$`, 'u');
+  } catch (e) { /* 旧内核无 \p 支持：多词只认 ASCII 拉丁 */ }
+  let LOOKBEHIND_OK = false;
+  try { LOOKBEHIND_OK = new RegExp('(?<![A-Za-z0-9_])x').test(' x'); } catch (e) { LOOKBEHIND_OK = false; }
+  const MULTIWORD_STOPWORDS = new Set([
+    'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'at', 'by', 'for', 'with',
+    'he', 'she', 'they', 'it', 'this', 'that', 'was', 'is', 'are', 'were', 'be',
+    'said', 'asked', 'replied', 'shouted', 'whispered', 'answered', 'looked', 'turned',
+  ]);
+  const codePointLength = (s) => [...String(s == null? '': s)].length;
+
+  /** 把各种来源的名字规整成可比较的形式 */
   function normalizeNpcName(raw) {
-    let s = String(raw == null ? '' : raw).replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-    s = s.replace(/^【(.+)】$/, '$1').replace(/^\*\*(.+)\*\*$/, '$1');
-    // 条目名常见的「【NPC】徐渭」「[角色]徐渭」：去掉开头的括号段
-    s = s.replace(/^(?:【[^】]{1,12}】|\[[^\]]{1,12}\])\s*/, '');
-    // NPC 前缀可直接贴名字（NPC徐渭）；角色/人物这类词必须带分隔符才算前缀，免得把「角色卡」削成「卡」
-    s = s.replace(/^NPC(?=[\u3400-\u9fff\s\-_：:·])/i, '');
-    s = s.replace(/^(角色|人物|配角|登场人物)[\s\-_：:·]+/, '');
-    s = s.replace(/^[\s\-_：:·]+/, '');
-    // 条目名尾巴上的括号注释（徐渭（剑客））
-    s = s.replace(/[（(][^）)]{0,16}[）)]$/, '');
-    // 世界书条目名常见的设定类后缀与敬称后缀（削掉后至少剩两字才削）
-    s = s.replace(/(的)?(详细)?(设定|介绍|档案|资料|详情|信息)$/, (m, _a, _b, _c, off, whole) => (off >= 2 ? '' : m));
-    s = s.replace(/(大人|先生|小姐|姑娘|公子|前辈|师父|师傅|殿下|陛下)$/, (m, _g, off) => (off >= 2 ? '' : m));
-    s = s.replace(/[：:，,。！？；;、]+$/, '').trim();
+    // 剥控制/bidi/零宽（保留 ZWNJ/ZWJ），内部空白折叠成单个空格
+    let s = stripInvisible(String(raw == null? '': raw).normalize('NFC'))
+      .replace(/\s+/g, ' ').trim();
+    // 循环剥离：**徐渭**（剑客）、徐渭（剑客）大人 这类组合要剥到稳定为止
+    for (let round = 0; round < 6; round++) {
+      const before = s;
+      s = s.replace(/^\*\*(.+?)\*\*(.*)$/, '$1$2').trim();
+      // 开头括号段：已知分类词才删；括号外是设定/职业词而括号内像人名时取括号内
+      const bracket = s.match(/^(?:\u3010([^\u3011]{1,16})\u3011|\[([^\]]{1,16})\])\s*(.*)$/);
+      if (bracket) {
+        const inside = (bracket[1] || bracket[2] || '').trim();
+        const rest = (bracket[3] || '').trim();
+        if (!rest) s = inside;
+        else if (NPC_CATEGORY_WORDS.has(inside) || NPC_CATEGORY_WORDS.has(inside.toLowerCase())) s = rest;
+        else if ((NPC_SOFT_STOPWORDS.has(rest) || /^(的)?(详细)?(设定|介绍|档案|资料|详情|信息)$/.test(rest))
+            && inside &&!NPC_STOPWORDS_LOWER.has(inside.toLowerCase())
+            &&!/[：:，,。！？；;、（）()\[\]《》“”「」『』"'\\\/]/.test(inside)) {
+          s = inside;
+        }
+        // 未知括号段 + 正常名字：不删，留给人名判定拒绝（宁可漏不可错）
+      }
+      s = s.replace(/^NPC(?=[\u3400-\u9fff\s\-_：:·])/i, '');
+      s = s.replace(/^(角色|人物|配角|登场人物)[\s\-_：:·]+/, '');
+      s = s.replace(/^[\s\-_：:·]+/, '');
+      s = s.replace(/[（(][^）)]{0,16}[）)]$/, '');
+      s = s.replace(/(的)?(详细)?(设定|介绍|档案|资料|详情|信息)$/,
+        (m, _a, _b, _c, off) => (off >= 2? '': m));
+      s = s.replace(/(大人|先生|小姐|姑娘|公子|前辈|师父|师傅|殿下|陛下)$/,
+        (m, _g, off) => (off >= 2? '': m));
+      s = s.replace(/[：:，,。！？；;、]+$/, '').trim();
+      if (s === before) break;
+    }
     return s;
   }
 
   /**
-   * 这个字符串像不像人名。
-   * strong=true 时允许单字名（【名】、**名**：这类强标签里单字也算数），
-   * 也放行职业泛称（【掌柜】）；弱标签（裸「名：“」）要求至少两字且不收泛称，
-   * 免得把叙事片段误认成人名。
-   */
+  * 这个字符串像不像人名。strong=true 允许单字名与职业泛称；
+  * 弱标签要求至少两字且不收泛称。长度按 code point 计。
+  */
   function isLikelyPersonName(raw, strong) {
     const name = normalizeNpcName(raw);
-    if (!name || NPC_STOPWORDS.has(name)) return false;
-    if (!strong && NPC_SOFT_STOPWORDS.has(name)) return false;
-    const isLatinName = /^[A-Za-z][A-Za-z .'-]*$/.test(name);
-    if (name.length > (isLatinName ? 20 : 12)) return false;
-    if (!strong && name.length < 2) return false;
-    if (/[：:，,。！？；;、（）()【】\[\]《》“”「」『』"'\\\/^$*+?{}|<>]/.test(name)) return false;
+    if (!name || NPC_STOPWORDS_LOWER.has(name.toLowerCase())) return false;
+    if (!strong && NPC_SOFT_LOWER.has(name.toLowerCase())) return false;
+    if (!PERSON_CHAR_RE.test(name)) return false;
+    const isLatinName = /^[A-Za-z][A-Za-z .'\-]*$/.test(name);
+    const isMultiwordName = /\s/.test(name)
+      && (isLatinName || (MULTIWORD_NAME_RE && MULTIWORD_NAME_RE.test(name)));
+    if (codePointLength(name) > (isMultiwordName? 30: 14)) return false;
+    if (!strong && codePointLength(name) < 2) return false;
+    if (/[：:，,。！？；;、（）()\u3010\u3011\[\]《》“”「」『』"\\\/^$*+?{}|<>]/.test(name)) return false;
     if (/^\d+$/.test(name)) return false;
-    if (/^[A-Z]{1,4}$/.test(name)) return false; // 缩略语（NPC、AI、OS…）不是人名
-    if (/\s/.test(name) && !isLatinName) return false;
-    // 以虚词结尾的多半是叙事片段（「他把」「众人就」），不是人名
+    if (/^(npc|ai|os|ps|hp|mp|gm|dm)$/i.test(name)) return false;
+    if (/\s/.test(name) &&!isMultiwordName) return false;
+    if (isMultiwordName) {
+      const words = name.split(/\s+/);
+      if (words.length > 5) return false;
+      // 叙事句里的功能词/说话动词出现即拒绝（van/von/de 这类贵族小词不在表里）
+      if (words.some((w) => MULTIWORD_STOPWORDS.has(w.toLowerCase().replace(/\.$/, '')))) return false;
+    }
     if (/(们|的|了|是|在|把|被|给|对|和|与|就|都|也|还|又|正|已|将|要|会|能)$/.test(name)) return false;
-    // 以叙事/系统词结尾的是标签而不是人（「徐渭的内心」「系统提示」）
     if (/(内心|心声|独白|旁白|视角|提示|说明|状态|属性|效果|警告|任务|奖励|系统|规则|设定|时间|地点|场景|背景|音乐|音效|备注|注意|OS)$/i.test(name)) return false;
-    // 章节标记（「第一章：」）不是台词
+    // 人名+状态字段后缀（徐渭好感度）不是说话人
+    for (const suffix of NPC_FIELD_SUFFIXES) {
+      if (name.length > suffix.length && name.endsWith(suffix)) return false;
+    }
+    if (isMultiwordName) {
+      const words = name.split(/\s+/);
+      if (words.length > 1 && NPC_STOPWORDS_LOWER.has(words[words.length - 1].toLowerCase())) return false;
+    }
+    // 叙事动作残片不是人名
+    if (/(转头|回头|抬头|低头|笑着|看着|望着|盯着|闻言|忍不住|话音|与此同时|片刻之后)/.test(name)) return false;
     if (/^第.{1,3}(章|节|回|幕|卷)$/.test(name)) return false;
     return true;
   }
 
+  const NPC_ACTION_MARKERS = [
+    '转过头', '转头', '回过头', '回头', '抬起头', '抬头', '低下头', '低头',
+    '笑了起来', '笑着', '看着', '望着', '盯着', '瞥了', '皱起眉', '皱眉',
+    '叹了口气', '点了点头', '摇了摇头', '闻言', '忍不住', '话音刚落', '话音未落',
+    '沉默片刻', '与此同时', '片刻之后', '半晌之后',
+  ];
+  const NPC_NARRATIVE_PREFIXES = [
+    '与此同时', '片刻之后', '半晌之后', '话音刚落', '话音未落', '沉默片刻',
+    '这时', '此时', '随后', '接着', '然后', '突然', '只见', '闻言', '忍不住',
+  ];
+
   /**
-   * 从一段聊天文本里提取「说话人标签」：行首的 【名】、**名**：、名：“”、名说道：“”、名：台词，
-   * 以及同一行里句号/闭引号之后的第二个说话人。不猜句中主语——
-   * 宁可漏掉，也不要把叙事片段误报成 NPC。
-   * @returns {{name: string, count: number, snippet: string}[]}
-   */
-  function extractSpeakerNames(text) {
+  * 叙事动作式说话人规整：徐渭转头笑着说道 → 徐渭；与此同时徐渭说道 → 徐渭；
+  * 规整不出可信人名就返回 ''（放弃，宁可漏不可误报）。
+  * 有词典时优先认词典名（出现位置最靠前的那个是主语）。
+  */
+  /** 词典预规整：名字只规整一次，按首字索引，跨分块/跨楼层复用 */
+  function prepareDictionary(names) {
+    const list = [];
+    const seen = new Set();
+    for (const n of names || []) {
+      const name = normalizeNpcName(n);
+      if (!name || seen.has(npcCompareKey(name))) continue;
+      seen.add(npcCompareKey(name));
+      list.push(name);
+    }
+    const byFirst = new Map();
+    for (const name of list) {
+      const first = name[0];
+      if (!byFirst.has(first)) byFirst.set(first, []);
+      byFirst.get(first).push(name);
+    }
+    return { names: list, byFirst };
+  }
+
+  function cleanNarrativeSpeaker(raw, dictionaryNames) {
+    let s = normalizeNpcName(raw);
+    if (!s) return '';
+    // 剥尾部说话动词（单字动词只在前缀够长或代词时剥，保住王道/张问）
+    const verb = s.match(/^(.*?)(低声道|沉声道|轻声道|冷声道|高声道|冷笑道|苦笑道|开口道|喃喃道|说道|问道|答道|喊道|叫道|笑道|叹道|开口|说|道|问|答|喊|笑|叹)$/);
+    if (verb && (verb[2].length >= 2 || codePointLength(verb[1]) >= 2 || NPC_STOPWORDS.has(verb[1]))) {
+      s = verb[1];
+    }
+    // 副词粘名：徐渭缓缓 / 徐渭轻声
+    const adv = s.replace(/(缓缓|轻轻|慢慢|低低|沉沉|冷冷|淡淡|微微|静静|默默|悄悄|幽幽|悠悠|徐徐|款款|喃喃|轻声|低声|沉声|冷声|高声|柔声|厉声|颤声|哑声)$/, '');
+    if (adv!== s) {
+      if (codePointLength(adv) < 2) return '';
+      s = adv;
+    }
+    const hasAction = NPC_ACTION_MARKERS.some((m) => s.includes(m))
+      || NPC_NARRATIVE_PREFIXES.some((m) => s.startsWith(m))
+      || /^.{2,6}?对.{1,6}?说$/.test(s);
+    if (!hasAction) return s;
+    // 词典佐证：动作短语里出现位置最靠前的词典名是说话人（预规整词典按首字查）
+    const prepared = dictionaryNames && dictionaryNames.byFirst
+      ? dictionaryNames : prepareDictionary(dictionaryNames || []);
+    let best = null;
+    for (let i = 0; i < s.length; i++) {
+      const cands = prepared.byFirst.get(s[i]);
+      if (!cands) continue;
+      for (const d of cands) {
+        if (s.startsWith(d, i)
+          && (!best || i < best.idx || (i === best.idx && d.length > best.name.length))) {
+          best = { name: d, idx: i };
+        }
+      }
+      if (best && best.idx === i) {
+        // 已找到最靠前位置，只需确认同位置最长者（上面已比），可提前结束
+        // 但同位置更长名也在同一 cands 里，已遍历完
+        break;
+      }
+    }
+    if (best) return best.name;
+    // 对…说 结构：徐渭对沈砚说 → 徐渭
+    const toSay = s.match(/^(.{2,6}?)对.{1,6}?说$/);
+    if (toSay && isLikelyPersonName(toSay[1], false)) return toSay[1];
+    // 剥叙事前缀后看剩余
+    let rest = s;
+    let stripped = true;
+    while (stripped) {
+      stripped = false;
+      for (const pre of NPC_NARRATIVE_PREFIXES) {
+        if (rest.startsWith(pre) && rest.length > pre.length) {
+          rest = rest.slice(pre.length).replace(/^[，,、\s]+/, '');
+          stripped = true;
+        }
+      }
+    }
+    if (rest!== s) {
+      if (!NPC_ACTION_MARKERS.some((m) => rest.includes(m)) && isLikelyPersonName(rest, false)) return rest;
+      s = rest;
+    }
+    // 动作标记前的人名：徐渭转头笑着 → 徐渭；徐渭看着沈砚 → 徐渭
+    let cut = -1;
+    for (const m of NPC_ACTION_MARKERS) {
+      const idx = s.indexOf(m);
+      if (idx > 0 && (cut < 0 || idx < cut)) cut = idx;
+    }
+    if (cut > 0) {
+      const prefix = s.slice(0, cut);
+      if (codePointLength(prefix) >= 2 && codePointLength(prefix) <= 6
+          && isLikelyPersonName(prefix, false)) return prefix;
+    }
+    return '';
+  }
+
+  /**
+  * 从一段聊天文本里提取「说话人标签」。
+  * strength: strong=/**名**，normal=名：“”/名：台词，
+  * weak=动词式/无冒号引号式（单次出现不自动勾选，见 scanChatForNpcs）。
+  * 按命中位置去重后正常计数：行首与行内同一命中只计一次。
+  * @returns {{name: string, count: number, weakCount: number, strongCount: number, snippet: string}[]}
+  */
+  const SPEAKER_KNOWN_TAGS_RE = /<\/?(?:div|span|p|br|hr|b|i|u|s|strong|em|small|sub|sup|a|img|ul|ol|li|table|thead|tbody|tr|td|th|h[1-6]|blockquote|pre|code|details|summary|section|article|header|footer|main|nav|aside|figure|figcaption|font|center|ruby|rt|rp)(?:\s[^<>]{0,200})?\/?>/gi;
+  const SPEAKER_NAME_CHARS = '[^\\s：:，,。！？；;、（）()\\u3010\\u3011“”「」『』]';
+  // 拉丁名：每词长度有界、词内不含空格、最多 5 词，段间不重叠，
+  // 长英文行不会灾难性回溯（旧模式字符类含空格且与后续分组重叠）
+  const SPEAKER_LATIN_WORD = "[A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f][A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f.'\\-]{0,24}";
+  const SPEAKER_LATIN_NAME = `${SPEAKER_LATIN_WORD}(?: ${SPEAKER_LATIN_WORD}){0,4}`;
+  const SPEAKER_VERB_RE = new RegExp(`^(${SPEAKER_NAME_CHARS}{1,20}?)(?:低声道|沉声道|轻声道|冷声道|高声道|冷笑道|苦笑道|笑道|叹道|说道|问道|答道|喊道|叫道|开口道|喃喃道|开口|低语|沉声|轻声|提醒|补充|解释|反驳|打断|说|道|问|答|喊|笑|叹)\\s*[:：]`);
+  const SPEAKER_LATIN_SAID_RE = new RegExp(`^(${SPEAKER_LATIN_NAME})\\s+(?:said|asked|replied|shouted|whispered|answered)\\s*[:：]`, 'i');
+  const SPEAKER_LATIN_QUOTE_RE = new RegExp(`^(${SPEAKER_LATIN_NAME})\\s*[:：]\\s*[“「『"]`);
+  const SPEAKER_LATIN_COLON_RE = new RegExp(`^(${SPEAKER_LATIN_NAME})\\s*[:：]\\s*\\S`);
+  const SPEAKER_QUOTE_RE = new RegExp(`^(${SPEAKER_NAME_CHARS}{1,20})(?:（[^）]{0,20}）)?\\s*[:：]\\s*[“「『"]`);
+  const SPEAKER_BRACKET_QUOTE_RE = new RegExp(`^(${SPEAKER_NAME_CHARS}{2,12})[「『]`);
+  const SPEAKER_COLON_RE = new RegExp(`^(${SPEAKER_NAME_CHARS}{2,6})(?:（[^）]{0,20}）)?\\s*[:：]\\s*\\S`);
+  const SPEAKER_INLINE_PATTERNS = [
+    { re: new RegExp(`(?:^|[。！？…\\n”」』；;])\\s*\u3010([^\u3011]{1,14})\u3011`, 'g'), strength: 'strong'},
+    { re: new RegExp(`(?:^|[。！？…\\n”」』；;])\\s*(${SPEAKER_LATIN_NAME})\\s*[:：]\\s*[“「『"]`, 'g'), strength: 'normal'},
+    { re: new RegExp(`(?:^|[。！？…\\n”」』；;])\\s*(${SPEAKER_NAME_CHARS}{1,20})(?:（[^）]{0,20}）)?\\s*[:：]\\s*[“「『"]`, 'g'), strength: 'normal'},
+    { re: new RegExp(`(?:^|[。！？…\\n”」』；;])\\s*(${SPEAKER_NAME_CHARS}{1,20}?)(?:说道|问道|答道|喊道|笑道|叹道|说|道|问|答)\\s*[:：]`, 'g'), strength: 'weak', verb: true},
+    { re: new RegExp(`(?:^|[。！？…\\n”」』；;])\\s*(${SPEAKER_NAME_CHARS}{2,12})[「『]`, 'g'), strength: 'weak'},
+  ];
+
+  function extractSpeakerNames(text, options) {
+    const opts = options || {};
+    const dictionaryNames = opts.preparedDictionary
+      || prepareDictionary(opts.dictionaryNames
+        || (opts.dictionary || []).map((d) => (d && d.name) || ''));
     const out = [];
-    const seen = new Map();
-    const push = (raw, snippet, strong, countIt = true) => {
-      const name = normalizeNpcName(raw);
-      if (!isLikelyPersonName(name, strong)) return;
-      const prev = seen.get(name);
-      if (prev) { if (countIt) prev.count++; return; }
-      const item = {
-        name,
-        count: 1,
-        snippet: String(snippet || '').replace(/\s+/g, ' ').trim().slice(0, 60),
-      };
-      seen.set(name, item);
-      out.push(item);
+    const byKey = new Map();
+    const seenPositions = new Set();
+    const push = (raw, snippet, strength, position) => {
+      const cleaned = cleanNarrativeSpeaker(raw, dictionaryNames);
+      if (!cleaned) return;
+      const name = normalizeNpcName(cleaned);
+      if (!isLikelyPersonName(name, strength === 'strong')) return;
+      const key = npcCompareKey(name);
+      if (position!= null) {
+        const posKey = `${key}@${position}`;
+        if (seenPositions.has(posKey)) return;
+        seenPositions.add(posKey);
+      }
+      let item = byKey.get(key);
+      if (!item) {
+        item = {
+          name, count: 0, weakCount: 0, strongCount: 0,
+          snippet: sliceSafe(String(snippet || '').replace(/\s+/g, ' ').trim(), 60),
+        };
+        byKey.set(key, item);
+        out.push(item);
+      }
+      item.count++;
+      if (strength === 'weak') item.weakCount++;
+      else item.strongCount++;
     };
 
-    // 预处理：去掉代码块与 HTML 标签（前端卡的消息里标签常裹在 <div> 里）
-    const cleaned = String(text == null ? '' : text)
+    // 预处理：去代码块与已知 HTML 标签（限标签长度，消除 O(n²)，
+    // 也不吞尖括号里的台词——未知标签原样保留）
+    SPEAKER_KNOWN_TAGS_RE.lastIndex = 0;
+    const cleaned = String(text == null? '': text)
       .replace(/```[\s\S]*?```/g, '\n')
-      .replace(/<\/?[a-zA-Z][^>]*>/g, '\n');
+      .replace(SPEAKER_KNOWN_TAGS_RE, '\n');
 
-    const NAME_CHARS = '[^\\s：:，,。！？；;、（）()【】“”「」『』]';
-    // 「徐渭缓缓说道」里动词前的副词会粘进名字，剥掉；剥完不足两字说明整段只是副词，作废
-    const cleanVerbName = (n) => {
-      const s = String(n).replace(/(缓缓|轻轻|慢慢|低低|沉沉|冷冷|淡淡|微微|静静|默默|悄悄|幽幽|悠悠|徐徐|款款|喃喃|轻声|低声|沉声|冷声|高声|柔声|厉声|颤声|哑声)$/, '');
-      return s.length >= 2 ? s : (s === n ? n : '');
-    };
-    const verbRe = new RegExp(`^(?<name>${NAME_CHARS}{1,12}?)(?:低声道|沉声道|轻声道|冷声道|高声道|笑道|冷笑道|苦笑道|叹道|说道|问道|答道|喊道|叫道|开口道|喃喃道|开口|低语|沉声|轻声|提醒|补充|解释|反驳|打断|说|道|问|答|喊|笑|叹)\\s*[:：]`);
-    for (const rawLine of cleaned.split(/\n+/)) {
-      // 去掉行首的引用标记、列表标记与编号（单个 * 是列表标记，** 是粗体不能动）
-      const line = rawLine.trim().replace(/^>\s*/, '').replace(/^[-•·]\s*/, '').replace(/^\*(?!\*)\s*/, '').replace(/^\d{1,3}[.、)]\s*/, '');
+    const lines = cleaned.split('\n');
+    let lineStart = 0;
+    for (const rawLine of lines) {
+      const thisStart = lineStart;
+      lineStart += rawLine.length + 1;
+      const line = rawLine.trim().replace(/^>\s*/, '').replace(/^[-•·]\s*/, '')
+        .replace(/^\*(?!\*)\s*/, '').replace(/^\d{1,3}[.、)]\s*/, '');
       if (!line) continue;
+      const lineText = line.replace(/^(与此同时|片刻之后|半晌之后|话音刚落|话音未落)[，,、\s]*/, '');
+      const posOf = (captured) => {
+        const idx = rawLine.indexOf(captured);
+        return thisStart + (idx >= 0? idx: 0);
+      };
       let m;
-      if ((m = line.match(/^【([^】]{1,14})】/))) { push(m[1], line, true); continue; }
-      if ((m = line.match(/^\*\*([^*]{1,14})\*\*\s*(?:[:：]\s*)?[“「『"]/))) { push(m[1], line, true); continue; }
-      if ((m = line.match(/^\*\*([^*]{1,14})\*\*\s*[:：]/))) { push(m[1], line, true); continue; }
-      // 说话动词式必须排在引号式前面：否则「徐渭说道：“」会被引号式把「说道」吞进名字
-      // 名字以写/记/载等结尾的是「信上写道」这类叙事，不是人
-      if ((m = line.match(verbRe))) { const vn = cleanVerbName(m.groups.name); if (vn && !/(写|记|载|传|报|述)$/.test(vn)) push(vn, line, false); continue; }
-      if ((m = line.match(new RegExp(`^(${NAME_CHARS}{1,12})(?:（[^）]{0,20}）)?\\s*[:：]\\s*[“「『"]`)))) { push(m[1], line, false); continue; }
-      // 无引号的「名：台词」式（不少卡是这个格式）；名字限 2–6 字，系统类标签靠停用词与后缀规则拦
-      if ((m = line.match(new RegExp(`^(${NAME_CHARS}{2,6})(?:（[^）]{0,20}）)?\\s*[:：]\\s*\\S`)))) { push(m[1], line, false); continue; }
+      if ((m = lineText.match(/^\u3010([^\u3011]{1,14})\u3011/))) { push(m[1], lineText, 'strong', posOf(m[1])); continue;}
+      if ((m = lineText.match(/^\*\*([^*]{1,14})\*\*\s*(?:[:：]\s*)?[“「『"]/))) { push(m[1], lineText, 'strong', posOf(m[1])); continue;}
+      if ((m = lineText.match(/^\*\*([^*]{1,14})\*\*\s*[:：]/))) { push(m[1], lineText, 'strong', posOf(m[1])); continue;}
+      // 英文空格名/撇号名：Mary Jane Watson: "..." / O'Brien: "..."
+      if ((m = lineText.match(SPEAKER_LATIN_SAID_RE))) {
+        push(m[1], lineText, 'weak', posOf(m[1])); continue;
+      }
+      if ((m = lineText.match(SPEAKER_LATIN_QUOTE_RE))) { push(m[1], lineText, 'normal', posOf(m[1])); continue;}
+      if ((m = lineText.match(SPEAKER_LATIN_COLON_RE))) { push(m[1], lineText, 'normal', posOf(m[1])); continue;}
+      // 说话动词式（弱标签）必须排在引号式前面
+      if ((m = lineText.match(SPEAKER_VERB_RE))) {
+        const vn = cleanNarrativeSpeaker(m[1], dictionaryNames);
+        if (vn &&!/(写|记|载|传|报|述)$/.test(vn)) push(vn, lineText, 'weak', posOf(m[1]));
+        continue;
+      }
+      if ((m = lineText.match(SPEAKER_QUOTE_RE))) {
+        push(m[1], lineText, 'normal', posOf(m[1])); continue;
+      }
+      // 无冒号引号式：名「…」/名『…』（弱标签）
+      if ((m = lineText.match(SPEAKER_BRACKET_QUOTE_RE))) {
+        push(m[1], lineText, 'weak', posOf(m[1])); continue;
+      }
+      if ((m = lineText.match(SPEAKER_COLON_RE))) {
+        push(m[1], lineText, 'normal', posOf(m[1])); continue;
+      }
     }
 
-    // 同一行内的后续说话人：「徐渭：“走。”沈砚：“等等。”」——只认句号/闭引号/换行之后的位置
-    // 引号式会把「徐渭说道」整体当名字，先把尾巴上的说话动词剥掉（单字动词默认不剥，保住「王道」这类名字）
-    const stripSpeechVerb = (n) => {
-      const vm = String(n).match(/^(.*?)(低声道|沉声道|轻声道|冷声道|高声道|冷笑道|苦笑道|开口道|喃喃道|说道|问道|答道|喊道|叫道|笑道|叹道|开口|说|道|问|答|喊|笑|叹)$/);
-      if (!vm) return n;
-      // 剥完只剩一个字的，只有这个字是代词（他/她/我/你…）时才剥：「他说」→「他」会被停用词拦下；
-      // 否则保住「王道」「张问」这类名字
-      if (vm[2].length >= 2 || vm[1].length >= 2 || NPC_STOPWORDS.has(vm[1])) return vm[1];
-      return n;
-    };
-    const inlineRe = new RegExp(`(?:^|[。！？…\\n”」』])\\s*(${NAME_CHARS}{1,12})(?:（[^）]{0,20}）)?\\s*[:：]\\s*[“「『"]`, 'g');
-    let im;
-    while ((im = inlineRe.exec(cleaned))) {
-      const n = cleanVerbName(stripSpeechVerb(im[1]));
-      // 剥掉动词后以写/记/载结尾的是「信上写道」式叙事，不是人
-      if (!n || (n !== im[1] && /(写|记|载|传|报|述)$/.test(n))) continue;
-      push(n, im[0], false, false);
+    // 行内后续说话人：句号/闭引号/分号之后的位置；形式也算
+    for (const { re, strength, verb } of SPEAKER_INLINE_PATTERNS) {
+      re.lastIndex = 0;
+      let im;
+      while ((im = re.exec(cleaned))) {
+        const captured = im[1];
+        const namePos = im.index + im[0].indexOf(captured);
+        const cleanedName = cleanNarrativeSpeaker(captured, dictionaryNames);
+        if (!cleanedName) continue;
+        if ((verb || cleanedName !== captured) && /(写|记|载|传|报|述)$/.test(cleanedName)) continue;
+        push(cleanedName, im[0], strength, namePos);
+      }
     }
-    const inlineVerbRe = new RegExp(`(?:^|[。！？…\\n”」』])\\s*(${NAME_CHARS}{1,12}?)(?:说道|问道|答道|喊道|笑道|叹道|说|道|问|答)\\s*[:：]`, 'g');
-    while ((im = inlineVerbRe.exec(cleaned))) { const vn = cleanVerbName(im[1]); if (vn && !/(写|记|载|传|报|述)$/.test(vn)) push(vn, im[0], false, false); }
-
     return out;
   }
 
   /**
-   * 扫描聊天记录找 NPC 候选：群聊消息的发言人、台词标签、以及词典里已有名字在正文中的出现。
-   * @param {Array} messages getChatMessages 的返回（{message_id, name, role, message}）
-   * @param {{excludeNames?: string[], dictionary?: {name: string, aliases?: string[]}[]}} [options]
-   */
+  * 扫描聊天记录找 NPC 候选。词典提及用首字/二元组索引预筛；
+  * 拉丁词条单词边界匹配；中文常见词名提及不计数；候选上限 500。
+  */
   function scanChatForNpcs(messages, options) {
     const opts = options || {};
-    const exclude = new Set((opts.excludeNames || []).map(normalizeNpcName).filter(Boolean));
-    const byName = new Map();
+    const exclude = new Set((opts.excludeNames || [])
+        .map((n) => npcCompareKey(normalizeNpcName(n))).filter(Boolean));
+    const byKey = new Map();
     const ensure = (name) => {
-      let c = byName.get(name);
+      const key = npcCompareKey(name);
+      let c = byKey.get(key);
       if (!c) {
         c = {
           name, aliases: [], count: 0, speakerCount: 0, mentionCount: 0,
+          weakSpeakerCount: 0, strongSpeakerCount: 0,
           firstMessageId: null, lastMessageId: null, snippets: [], fromMessageName: false,
         };
-        byName.set(name, c);
+        byKey.set(key, c);
       }
       return c;
     };
 
-    // 词典按名字合并（同一 NPC 在多本世界书里出现时只记一份，免得提及次数翻倍）；
-    // 单字词条不参与正文匹配，免得满篇都是「提及」
-    const dictByName = new Map();
+    const dictByKey = new Map();
     for (const d of opts.dictionary || []) {
       const n = normalizeNpcName(d && d.name);
-      if (!n || exclude.has(n)) continue;
-      const terms = [n, ...((d && d.aliases) || []).map(normalizeNpcName).filter(Boolean)]
-        .filter((t) => t.length >= 2);
-      const prev = dictByName.get(n);
-      if (prev) { for (const t of terms) if (!prev.terms.includes(t)) prev.terms.push(t); }
-      else dictByName.set(n, { name: n, terms });
+      if (!n || exclude.has(npcCompareKey(n))) continue;
+      const termTexts = [n,...((d && d.aliases) || []).map(normalizeNpcName).filter(Boolean)]
+        .filter((t) => codePointLength(t) >= 2);
+      const key = npcCompareKey(n);
+      let entry = dictByKey.get(key);
+      if (!entry) { entry = { name: n, terms: [], termKeys: new Set()}; dictByKey.set(key, entry);}
+      for (const t of termTexts) {
+        const tk = npcCompareKey(t);
+        if (entry.termKeys.has(tk)) continue;
+        entry.termKeys.add(tk);
+        entry.terms.push({ text: t, key: tk, common: NPC_COMMON_WORD_NAMES.has(t)});
+      }
     }
-    const dict = [...dictByName.values()].filter((d) => d.terms.length);
+    const dict = [...dictByKey.values()].filter((d) => d.terms.length);
+    const preparedDictionary = prepareDictionary(dict.map((d) => d.name));
+    // 拉丁词条边界正则预编译，不逐楼重建
+    for (const d of dict) {
+      for (const t of d.terms) {
+        if (/^[A-Za-z]/.test(t.text) && LOOKBEHIND_OK) {
+          const escRe = t.text.normalize('NFC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          t.regex = new RegExp(`(?<![A-Za-z0-9_])${escRe}(?![A-Za-z0-9_])`, 'i');
+        }
+      }
+    }
+    // 词典提及用 Aho-Corasick 自动机单趟扫描正文：同前缀词条再多也不逐词 includes
+    const acNodes = [{ next: new Map(), fail: 0, out: [] }];
+    dict.forEach((d, di) => {
+      for (const t of d.terms) {
+        if (t.common) continue;
+        const needle = t.text.normalize('NFC').toLowerCase();
+        let node = 0;
+        for (let ci = 0; ci < needle.length; ci++) {
+          const ch = needle[ci];
+          if (!acNodes[node].next.has(ch)) {
+            acNodes[node].next.set(ch, acNodes.length);
+            acNodes.push({ next: new Map(), fail: 0, out: [] });
+          }
+          node = acNodes[node].next.get(ch);
+        }
+        acNodes[node].out.push({ di, term: t, len: needle.length });
+      }
+    });
+    {
+      const queue = [];
+      for (const child of acNodes[0].next.values()) queue.push(child);
+      for (let qi = 0; qi < queue.length; qi++) {
+        const v = queue[qi];
+        for (const [ch, u] of acNodes[v].next) {
+          let f = acNodes[v].fail;
+          while (f && !acNodes[f].next.has(ch)) f = acNodes[f].fail;
+          acNodes[u].fail = acNodes[f].next.has(ch) ? acNodes[f].next.get(ch) : 0;
+          acNodes[u].out.push(...acNodes[acNodes[u].fail].out);
+          queue.push(u);
+        }
+      }
+    }
+    const mentionMatches = (text) => {
+      const hay = String(text).normalize('NFC');
+      const lower = hay.toLowerCase();
+      const matched = new Set();
+      let node = 0;
+      for (let i = 0; i < lower.length; i++) {
+        const ch = lower[i];
+        while (node && !acNodes[node].next.has(ch)) node = acNodes[node].fail;
+        node = acNodes[node].next.has(ch) ? acNodes[node].next.get(ch) : 0;
+        for (const hit of acNodes[node].out) {
+          if (matched.has(hit.di)) continue;
+          if (/^[A-Za-z]/.test(hit.term.text)) {
+            const start = i - hit.len + 1;
+            const before = start > 0 ? hay[start - 1] : '';
+            const after = hay[i + 1] || '';
+            if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) continue;
+          }
+          matched.add(hit.di);
+        }
+      }
+      return matched;
+    };
 
-    for (const msg of Array.isArray(messages) ? messages : []) {
+    for (const msg of Array.isArray(messages)? messages: []) {
       if (!msg) continue;
-      // 酒馆助手的 role='system' 只对应旁白类系统消息（隐藏楼层仍是 assistant/user），
-      // 旁白文本里也可能有台词标签，照常扫文本；发言人名字只认 assistant 楼层（见下）
-      const id = Number.isFinite(msg.message_id) ? msg.message_id : null;
-      const text = String(msg.message == null ? '' : msg.message);
-      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 60);
+      const id = Number.isFinite(msg.message_id)? msg.message_id: null;
+      const text = String(msg.message == null? '': msg.message);
+      const snippet = sliceSafe(text.replace(/\s+/g, ' ').trim(), 60);
       const touch = (c, isSpeaker) => {
         c.count++;
         if (isSpeaker) c.speakerCount++; else c.mentionCount++;
-        if (id != null) {
+        if (id!= null) {
           if (c.firstMessageId == null || id < c.firstMessageId) c.firstMessageId = id;
           if (c.lastMessageId == null || id > c.lastMessageId) c.lastMessageId = id;
         }
-        if (snippet && c.snippets.length < 2 && !c.snippets.includes(snippet)) c.snippets.push(snippet);
+        if (snippet && c.snippets.length < 2 &&!c.snippets.includes(snippet)) c.snippets.push(snippet);
       };
 
-      // 同一楼里同一个人只记一次，发言标签与词典提及不重复计数
-      const speakers = new Set();
+      const speakers = new Map();
       const speakerName = normalizeNpcName(msg.name);
-      if (msg.role === 'assistant' && speakerName && !exclude.has(speakerName) && isLikelyPersonName(speakerName, true)) {
+      if (msg.role === 'assistant' && speakerName
+          &&!exclude.has(npcCompareKey(speakerName)) && isLikelyPersonName(speakerName, true)) {
         ensure(speakerName).fromMessageName = true;
-        speakers.add(speakerName);
+        speakers.set(npcCompareKey(speakerName), { name: speakerName, weak: 0, strong: 1});
       }
-      for (const s of extractSpeakerNames(text)) {
-        if (!exclude.has(s.name)) speakers.add(s.name);
+      for (const s of extractSpeakerNames(text, { preparedDictionary })) {
+        const key = npcCompareKey(s.name);
+        if (exclude.has(key)) continue;
+        const prev = speakers.get(key) || { name: s.name, weak: 0, strong: 0};
+        prev.weak += s.weakCount || 0;
+        prev.strong += s.strongCount || 0;
+        speakers.set(key, prev);
       }
-      for (const name of speakers) touch(ensure(name), true);
+      const speakerKeys = new Set(speakers.keys());
+      for (const info of speakers.values()) {
+        const c = ensure(info.name);
+        c.weakSpeakerCount += info.weak;
+        c.strongSpeakerCount += info.strong;
+        touch(c, true);
+      }
 
-      for (const d of dict) {
-        if (speakers.has(d.name)) continue;
-        if (d.terms.some((t) => t && text.includes(t))) touch(ensure(d.name), false);
+      if (dict.length && text) {
+        for (const di of mentionMatches(text)) {
+          const d = dict[di];
+          // 别名作说话人时词典提及不重复计
+          let speakerIsDict = false;
+          for (const tk of d.termKeys) if (speakerKeys.has(tk)) { speakerIsDict = true; break; }
+          if (!speakerIsDict) touch(ensure(d.name), false);
+        }
       }
     }
 
-    const out = [...byName.values()];
+    const out = [...byKey.values()];
     for (const c of out) {
-      c.score = c.speakerCount > 0
-        ? 4 + Math.min(2, c.speakerCount - 1) + (c.fromMessageName ? 1 : 0)
-        : (c.mentionCount > 0 ? 2 : 0);
+      if (c.strongSpeakerCount > 0) {
+        c.score = 4 + Math.min(2, c.speakerCount - 1) + (c.fromMessageName? 1: 0);
+      } else if (c.weakSpeakerCount >= 2 || (c.weakSpeakerCount >= 1 && c.mentionCount > 0)) {
+        c.score = 4;
+      } else if (c.weakSpeakerCount === 1) {
+        c.score = 3;
+      } else {
+        c.score = c.mentionCount > 0? 2: 0;
+      }
       c.preview = c.snippets[0] || '';
     }
     out.sort((a, b) => b.speakerCount - a.speakerCount || b.count - a.count || a.name.localeCompare(b.name, 'zh'));
-    return out;
+    return out.slice(0, 500);
+  }
+
+  /** 世界书人物信号按字段/分句形态匹配（行首 age:、年龄：、分句首性格…） */
+  const NPC_PERSON_SIGNAL_RES = NPC_PERSON_SIGNALS.map((signal) => (/^[a-z]+$/i.test(signal)
+    ? new RegExp(`(^|[\\n;；])\\s*${signal}\\s*[:=]`, 'im')
+    : new RegExp(`(^|[\\n。；;，,、【\\[（(])\\s*${signal}\\s*(?:[:：=]|为|是|[,，、]|[^\\s的测限规])`)));
+  function countPersonSignalHits(content) {
+    const text = String(content || '').slice(0, 5000);
+    let hits = 0;
+    for (const re of NPC_PERSON_SIGNAL_RES) if (re.test(text)) hits++;
+    return hits;
   }
 
   /**
-   * 从世界书条目里筛 NPC 候选并打分：条目标记、人物设定字段、触发词形态加分，
-   * 地点/物品/组织信号扣分。分数只用来排序与预勾选，最终由用户勾选确认。
-   */
+  * 从世界书条目里筛 NPC 候选并打分。低分候选保留为低可信（不自动勾选），
+  * 由调用方设下限与上限防刷屏；双人条目拆成两个候选。
+  */
   function worldbookNpcCandidates(wbEntries, worldbookName) {
     const out = [];
-    for (const e of Array.isArray(wbEntries) ? wbEntries : []) {
-      if (!e) continue;
-      const rawName = String(e.name == null ? '' : e.name).trim();
-      // 触发词防御性处理：个别版本可能是逗号分隔字符串；酒馆助手会把 /正则/ 形式的
-      // 触发词解析成 RegExp 对象，正则不能当名字，直接滤掉非字符串触发词
-      let rawKeys = e.strategy && e.strategy.keys;
-      if (typeof rawKeys === 'string') rawKeys = rawKeys.split(/[,，]/);
-      let keys = (Array.isArray(rawKeys) ? rawKeys : [])
+    const parseKeys = (rawKeys) => {
+      let keys = rawKeys;
+      if (typeof keys === 'string') keys = keys.split(/[,，]/);
+      if (keys && typeof keys === 'object' &&!Array.isArray(keys)) keys = keys.keys;
+      if (typeof keys === 'string') keys = keys.split(/[,，]/);
+      return (Array.isArray(keys)? keys: [])
         .filter((k) => typeof k === 'string')
         .map((k) => k.trim()).filter(Boolean);
-      if (e.use_regex) keys = keys.filter((k) => !/[\^$.*+?()[\]{}|\\]/.test(k) && !k.startsWith('/'));
-      const head = String(e.content == null ? '' : e.content).replace(/\s+/g, ' ').trim().slice(0, 1000);
+    };
+    for (const e of Array.isArray(wbEntries)? wbEntries: []) {
+      if (!e) continue;
+      const rawName = String(e.name == null? '': e.name).trim();
+      let keys = parseKeys(e.strategy && e.strategy.keys);
+      let secondaryKeys = parseKeys(e.strategy && e.strategy.keys_secondary);
+      if (!secondaryKeys.length) secondaryKeys = parseKeys(e.keys_secondary);
+      if (e.use_regex) {
+        const noRegex = (k) =>!/[\^$.*+?()[\]{}|\\]/.test(k) &&!k.startsWith('/');
+        keys = keys.filter(noRegex);
+        secondaryKeys = secondaryKeys.filter(noRegex);
+      }
+      const content = String(e.content == null? '': e.content);
+      const head = content.replace(/\s+/g, ' ').trim().slice(0, 1000);
 
       const keyNames = keys.map(normalizeNpcName).filter((k) => isLikelyPersonName(k, false));
-      // 别名放宽一档：掌柜/老板这类称呼触发词是作者明写的别名，留着才能把聊天里的
-      // 【掌柜】合并到本条目；但它不能当显示名、也不能给「触发词像人名」加分
-      const aliasNames = keys.map(normalizeNpcName)
-        .filter((k) => isLikelyPersonName(k, false) || NPC_SOFT_STOPWORDS.has(k));
+      const aliasOf = (list) => list.map(normalizeNpcName)
+        .filter((k) => k && (isLikelyPersonName(k, false) || NPC_SOFT_STOPWORDS.has(k)
+            || (codePointLength(k) === 1 && isLikelyPersonName(k, true))));
+      // 别名先去重再截断、优先短称呼；单字别名留作强标签合并（不作正文提及）
+      const dedupeAliases = (list) => {
+        const seen = new Set();
+        const uniq = [];
+        list.forEach((a, i) => {
+            const key = npcCompareKey(a);
+            if (seen.has(key)) return;
+            seen.add(key);
+            uniq.push({ a, i});
+        });
+        uniq.sort((x, y) => codePointLength(x.a) - codePointLength(y.a) || x.i - y.i);
+        return uniq.map((x) => x.a);
+      };
+      const primaryAliases = dedupeAliases(aliasOf(keys));
+      const secondaryAliases = dedupeAliases(aliasOf(secondaryKeys))
+        .filter((a) =>!primaryAliases.some((p) => npcCompareKey(p) === npcCompareKey(a)));
+
+      // 双人条目：名含 / 或 与 且两部分都在触发词里 → 拆成两个候选
+      let displayNames = null;
+      const splitParts = rawName.split(/\s*[/／]\s*|\s*与\s*/).map(normalizeNpcName).filter(Boolean);
+    if (splitParts.length === 2
+        && splitParts.every((part) => keyNames.some((k) => npcCompareKey(k) === npcCompareKey(part)))) {
+      displayNames = splitParts;
+    } else {
       let displayName = normalizeNpcName(rawName);
-      // 条目名是长句或泛称时，优先用第一个像人名的触发词当显示名
-      if ((!isLikelyPersonName(displayName, false) || displayName.length > 8) && keyNames.length) {
+      if ((!isLikelyPersonName(displayName, false) || codePointLength(displayName) > 8) && keyNames.length) {
         displayName = keyNames[0];
       }
-      // 显示名连强标签标准都过不了（带符号的拼接名等）就跳过，免得生成怪条目
-      if (!displayName || !isLikelyPersonName(displayName, true)) continue;
+      if (!displayName ||!isLikelyPersonName(displayName, true)) continue;
+      displayNames = [displayName];
+    }
 
-      let score = 0;
-      const reasons = [];
-      const nameBlob = `${rawName} ${keys.join(' ')}`;
-      if (/(NPC|npc|角色|人物|配角|登场)/.test(nameBlob)) { score += 3; reasons.push('条目标记为角色'); }
-      const headLower = head.toLowerCase();
-      const personHits = NPC_PERSON_SIGNALS.filter((s) => headLower.includes(s.toLowerCase()));
-      if (personHits.length) { score += Math.min(3, personHits.length); reasons.push('含人物设定字段'); }
-      if (keyNames.length && keys.length <= 4) { score += 2; reasons.push('触发词像人名'); }
-      if (head.startsWith(displayName) || head.includes(`${displayName}是`) || head.includes(`名叫${displayName}`)) {
-        score += 1; reasons.push('正文以人物介绍开头');
-      }
-      const negHits = NPC_NEGATIVE_SIGNALS.filter((s) => nameBlob.includes(s) || head.slice(0, 120).includes(s));
-      if (negHits.length) { score -= Math.min(4, negHits.length * 2); reasons.push('更像地点/物品/规则条目'); }
-      // 条目名明说自己是规则/系统/格式类的，基本不是人物
-      if (/(规则|系统|设定|世界观|指南|说明|协议|格式|模板|指令|须知|总览|目录)/.test(rawName)) score -= 5;
-      if (rawName.length > 14 || /[。！？]/.test(rawName)) score -= 2;
+    let score = 0;
+    const reasons = [];
+    const nameBlob = `${rawName} ${keys.join(' ')}`;
+    if (/(NPC|npc|角色|人物|配角|登场)/.test(nameBlob)) { score += 3; reasons.push('条目标记为角色');}
+    const personHits = countPersonSignalHits(content);
+    if (personHits) { score += Math.min(3, personHits); reasons.push('含人物设定字段');}
+    // 触发词多于 4 个仍给人名触发词分
+    if (keyNames.length) { score += 2; reasons.push('触发词像人名');}
+    const firstName = displayNames[0];
+    if (head.startsWith(firstName) || head.includes(`${firstName}是`) || head.includes(`名叫${firstName}`)) {
+      score += 1; reasons.push('正文以人物介绍开头');
+    }
+    // 负面信号：区分条目本身是组织/地点 vs 人物隶属（宗门弟子/位于某地不重扣）
+    const negInName = NPC_NEGATIVE_SIGNALS.filter((sig) => rawName.includes(sig));
+    const firstClause = head.slice(0, 160);
+    const subjectIsPlaceOrg = new RegExp(
+      `^${firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:是|为|位于|坐落于|坐落在)`,
+    ).test(firstClause)
+      && NPC_NEGATIVE_SIGNALS.some((sig) => firstClause.includes(sig))
+      &&!/(弟子|成员|门人|学生|出身|来自|住在|居住)/.test(firstClause);
+    const negHits = subjectIsPlaceOrg
+      ? NPC_NEGATIVE_SIGNALS.filter((sig) => firstClause.includes(sig))
+      : negInName;
+    if (negHits.length) { score -= Math.min(4, negHits.length * 2); reasons.push('更像地点/物品/规则条目');}
+    if (/(规则|系统|设定|世界观|指南|说明|协议|格式|模板|指令|须知|总览|目录)/.test(rawName)) score -= 5;
+    if (codePointLength(rawName) > 14 || /[。！？]/.test(rawName)) score -= 2;
 
+    for (const displayName of displayNames) {
+      const aliases = [...primaryAliases,...secondaryAliases]
+        .filter((k) => npcCompareKey(k)!== npcCompareKey(displayName)
+          &&!displayNames.some((d) => npcCompareKey(d) === npcCompareKey(k)))
+        .slice(0, 6);
       out.push({
-        name: displayName,
-        aliases: aliasNames.filter((k) => k !== displayName).slice(0, 4),
-        score,
-        reasons,
-        preview: head.slice(0, 60),
-        enabled: e.enabled !== false,
-        worldbook: String(worldbookName || ''),
-        // 条目名为空时用显示名兜底，保证导入记录与旧页签去重有据可依
-        entryName: rawName || displayName,
-        uid: e.uid == null ? null : e.uid,
+          name: displayName,
+          aliases,
+          score,
+          reasons: reasons.slice(),
+          preview: sliceSafe(head, 60),
+          enabled: e.enabled!== false,
+          worldbook: String(worldbookName || ''),
+          entryName: rawName || displayName,
+          uid: e.uid == null? null: e.uid,
       });
     }
-    out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'zh'));
-    return out;
+  }
+  out.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, 'zh'));
+  return out.slice(0, 500);
   }
 
   /**
-   * 合并多来源 NPC 候选：按名字或别名重叠去重，来源与出现证据叠加。
-   * 已在池里有同名条目的、以及排除名单里的（主角色/人设/群成员）直接滤掉并计数。
-   * @returns {{candidates: object[], excludedCount: number}}
-   */
+  * 合并多来源 NPC 候选：并查集按名字/别名连通分量合并与排除传播。
+  * 已被其他候选作主名的触发词不作别名；被 2+ 世界书候选共享的别名
+  * 不单独触发合并/排除。显示名按来源可信度选（世界书>开场白/聊天>AI）。
+  * @returns {{candidates: object[], excludedCount: number, truncatedCount: number}}
+  */
   function mergeNpcCandidates(candidates, options) {
     const opts = options || {};
-    const exclude = new Set((opts.excludeNames || []).map(normalizeNpcName).filter(Boolean));
-    const existing = new Set((opts.existingTitles || []).map(normalizeNpcName).filter(Boolean));
-    const byTerm = new Map();
-    const merged = [];
+    const stripTitleSeq = (t) => String(t == null? '': t)
+      .replace(/\s+\d+$/, '').replace(/\s*[（(]\d+[）)]$/, '');
+    const exclude = new Set((opts.excludeNames || [])
+        .map((n) => npcCompareKey(normalizeNpcName(n))).filter(Boolean));
+    const existing = new Set((opts.existingTitles || [])
+        .map((t) => npcCompareKey(normalizeNpcName(stripTitleSeq(t)))).filter(Boolean));
+    const bannedInitial = new Set([...exclude,...existing]);
 
     const list = [];
-    for (const raw of Array.isArray(candidates) ? candidates : []) {
+    for (const raw of Array.isArray(candidates)? candidates: []) {
       if (!raw) continue;
       const name = normalizeNpcName(raw.name);
       if (!name) continue;
-      const aliases = (raw.aliases || []).map(normalizeNpcName).filter((a) => a && a !== name);
-      list.push({ raw, name, aliases });
+      const aliases = [];
+      const seenAlias = new Set();
+      for (const a of (raw.aliases || []).map(normalizeNpcName).filter(Boolean)) {
+        const key = npcCompareKey(a);
+        if (key === npcCompareKey(name) || seenAlias.has(key)) continue;
+        seenAlias.add(key);
+        aliases.push(a);
+      }
+      const sources = Array.isArray(raw.sources)? raw.sources.slice(): [];
+      const isWorldbook = sources.includes('worldbook') ||!!raw.worldbook
+        || (Array.isArray(raw.worldbookEntries) && raw.worldbookEntries.length > 0);
+      list.push({ raw, name, aliases, sources, isWorldbook});
     }
 
-    // 预扫描出「整个人都排除」的名单：名字或别名命中排除名单（主角色/人设/群成员）
-    // 或已有条目的候选，其名字与全部别名都进 banned——否则已导入「老周」后，
-    // 聊天里以别名「掌柜」出现的同一人会漏过排除、复扫时以独立候选重现。
-    // 别名链可能隔一层才命中，迭代到不再新增为止（与候选顺序无关）。
-    const banned = new Set([...exclude, ...existing]);
-    const bannedFlag = list.map(() => false);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      list.forEach((c, i) => {
-        if (bannedFlag[i]) return;
-        if (banned.has(c.name) || c.aliases.some((a) => banned.has(a))) {
-          bannedFlag[i] = true;
-          banned.add(c.name);
-          for (const a of c.aliases) banned.add(a);
-          changed = true;
+    // 共享别名统计：只看世界书候选
+    const wbAliasOwners = new Map();
+    list.forEach((c, i) => {
+        if (!c.isWorldbook) return;
+        for (const a of c.aliases) {
+          const key = npcCompareKey(a);
+          if (!wbAliasOwners.has(key)) wbAliasOwners.set(key, new Set());
+          wbAliasOwners.get(key).add(i);
         }
+    });
+    for (const c of list) {
+      c.effectiveAliases = c.aliases.filter((a) => {
+          const key = npcCompareKey(a);
+          const owners = wbAliasOwners.get(key);
+          if (owners && owners.size >= 2) return false;
+          return true;
       });
     }
-    // 跳过计数按人头去重：被排除候选之间靠名字/别名连通的算同一个人
-    const parent = new Map();
-    const findRoot = (x) => {
+
+    // 并查集：名字/有效别名连通的候选是同一个人
+    const parent = list.map((_, i) => i);
+    const find = (x) => {
       let r = x;
-      while (parent.get(r) !== r) r = parent.get(r);
+      while (parent[r]!== r) { parent[r] = parent[parent[r]]; r = parent[r];}
       return r;
     };
+    const union = (a, b) => { const ra = find(a); const rb = find(b); if (ra!== rb) parent[rb] = ra;};
+    const termOwner = new Map();
     list.forEach((c, i) => {
-      if (!bannedFlag[i]) return;
-      const terms = [c.name, ...c.aliases];
-      for (const t of terms) if (!parent.has(t)) parent.set(t, t);
-      for (let k = 1; k < terms.length; k++) parent.set(findRoot(terms[k]), findRoot(terms[0]));
-    });
-    const excludedRoots = new Set();
-    list.forEach((c, i) => { if (bannedFlag[i]) excludedRoots.add(findRoot(c.name)); });
-
-    for (let ci = 0; ci < list.length; ci++) {
-      if (bannedFlag[ci]) continue;
-      const { raw, name, aliases } = list[ci];
-
-      let target = null;
-      for (const term of [name, ...aliases]) {
-        if (byTerm.has(term)) { target = byTerm.get(term); break; }
-      }
-      if (!target) {
-        target = {
-          name, aliases: [], score: 0, count: 0,
-          firstMessageId: null, lastMessageId: null,
-          preview: '', snippets: [], sources: [], worldbookEntries: [], enabled: true,
-        };
-        merged.push(target);
-      }
-      byTerm.set(name, target);
-      for (const a of aliases) {
-        byTerm.set(a, target);
-        if (!target.aliases.includes(a)) target.aliases.push(a);
-      }
-      target.score = Math.max(target.score, Number.isFinite(raw.score) ? raw.score : 0);
-      target.count += Number.isFinite(raw.count) ? raw.count : 0;
-      if (Number.isFinite(raw.firstMessageId)) {
-        target.firstMessageId = target.firstMessageId == null ? raw.firstMessageId : Math.min(target.firstMessageId, raw.firstMessageId);
-      }
-      if (Number.isFinite(raw.lastMessageId)) {
-        target.lastMessageId = target.lastMessageId == null ? raw.lastMessageId : Math.max(target.lastMessageId, raw.lastMessageId);
-      }
-      if (!target.preview && raw.preview) target.preview = String(raw.preview);
-      for (const sn of raw.snippets || []) {
-        if (sn && target.snippets.length < 2 && !target.snippets.includes(sn)) target.snippets.push(sn);
-      }
-      if (!target.preview && target.snippets.length) target.preview = target.snippets[0];
-      if (raw.enabled === false) target.enabled = false;
-      for (const src of raw.sources || []) {
-        if (src && !target.sources.includes(src)) target.sources.push(src);
-      }
-      if (raw.worldbook && raw.entryName) {
-        const wb = { worldbook: String(raw.worldbook), entryName: String(raw.entryName) };
-        if (!target.worldbookEntries.some((x) => x.worldbook === wb.worldbook && x.entryName === wb.entryName)) {
-          target.worldbookEntries.push(wb);
+        for (const term of [c.name,...c.effectiveAliases]) {
+          const key = npcCompareKey(term);
+          if (termOwner.has(key)) union(i, termOwner.get(key));
+          else termOwner.set(key, i);
         }
-        if (!target.sources.includes('worldbook')) target.sources.push('worldbook');
+    });
+    const components = new Map();
+    list.forEach((c, i) => {
+        const root = find(i);
+        if (!components.has(root)) components.set(root, []);
+        components.get(root).push(i);
+    });
+
+    const sourceRank = (c) => {
+      if (c.isWorldbook) return 3;
+      if (c.sources.includes('greeting') || c.sources.includes('chat')) return 2;
+      if (c.sources.includes('ai')) return 1;
+      return 0;
+    };
+
+    const merged = [];
+    let excludedCount = 0;
+    for (const indices of components.values()) {
+      const banned = indices.some((i) => {
+          const c = list[i];
+          return bannedInitial.has(npcCompareKey(c.name))
+            || c.effectiveAliases.some((a) => bannedInitial.has(npcCompareKey(a)));
+      });
+      if (banned) { excludedCount++; continue;}
+
+      const ranked = indices.slice().sort((a, b) => {
+          const ca = list[a];
+          const cb = list[b];
+          return sourceRank(cb) - sourceRank(ca)
+            || ((Number.isFinite(cb.raw.score)? cb.raw.score: 0) - (Number.isFinite(ca.raw.score)? ca.raw.score: 0))
+            || ((Number.isFinite(cb.raw.count)? cb.raw.count: 0) - (Number.isFinite(ca.raw.count)? ca.raw.count: 0))
+            || a - b;
+      });
+      const display = list[ranked[0]];
+      const target = {
+        name: display.name, aliases: [], score: 0, count: 0,
+        firstMessageId: null, lastMessageId: null,
+        preview: '', snippets: [], sources: [], worldbookEntries: [],
+        enabled: indices.some((i) => list[i].raw.enabled!== false),
+        fromMessageName: indices.some((i) =>!!list[i].raw.fromMessageName),
+      };
+      // 计数：开场白备选页只计出现，与聊天第 0 楼不叠加累计
+      let greetingCount = 0;
+      let chatCount = 0;
+      let otherCount = 0;
+      let chatFirst = null;
+      const aliasSeen = new Set([npcCompareKey(target.name)]);
+      const addAlias = (a) => {
+        const key = npcCompareKey(a);
+        if (!a || aliasSeen.has(key)) return;
+        aliasSeen.add(key);
+        target.aliases.push(a);
+      };
+      for (const i of ranked) {
+        const c = list[i];
+        const raw = c.raw;
+        if (i!== ranked[0]) addAlias(c.name);
+        for (const a of c.aliases) addAlias(a);
+        target.score = Math.max(target.score, Number.isFinite(raw.score)? raw.score: 0);
+        const rawCount = Number.isFinite(raw.count)? raw.count: 0;
+        if (c.sources.includes('greeting') &&!c.sources.includes('chat')) greetingCount += Math.min(1, rawCount || 1);
+        else if (c.sources.includes('chat')) {
+          chatCount += rawCount;
+          if (Number.isFinite(raw.firstMessageId)) {
+            chatFirst = chatFirst == null? raw.firstMessageId: Math.min(chatFirst, raw.firstMessageId);
+          }
+        } else otherCount += rawCount;
+        if (Number.isFinite(raw.firstMessageId)) {
+          target.firstMessageId = target.firstMessageId == null
+            ? raw.firstMessageId: Math.min(target.firstMessageId, raw.firstMessageId);
+        }
+        if (Number.isFinite(raw.lastMessageId)) {
+          target.lastMessageId = target.lastMessageId == null
+            ? raw.lastMessageId: Math.max(target.lastMessageId, raw.lastMessageId);
+        }
+        if (!target.preview && raw.preview) target.preview = String(raw.preview);
+        for (const sn of raw.snippets || []) {
+          if (sn && target.snippets.length < 2 &&!target.snippets.includes(sn)) target.snippets.push(sn);
+        }
+        for (const src of c.sources) if (src &&!target.sources.includes(src)) target.sources.push(src);
+        // 复制 raw.worldbookEntries（AI 二次合并保留世界书出处）
+        const wbList = [];
+        if (Array.isArray(raw.worldbookEntries)) {
+          for (const w of raw.worldbookEntries) {
+            if (w && w.worldbook && w.entryName) {
+              wbList.push({ worldbook: String(w.worldbook), entryName: String(w.entryName)});
+            }
+          }
+        }
+        if (raw.worldbook && raw.entryName) {
+          wbList.push({ worldbook: String(raw.worldbook), entryName: String(raw.entryName)});
+        }
+        for (const wb of wbList) {
+          if (!target.worldbookEntries.some((x) => x.worldbook === wb.worldbook && x.entryName === wb.entryName)) {
+            target.worldbookEntries.push(wb);
+          }
+          if (!target.sources.includes('worldbook')) target.sources.push('worldbook');
+        }
       }
+      target.count = otherCount + (greetingCount && chatFirst === 0
+          ? Math.max(chatCount, greetingCount)
+          : chatCount + greetingCount);
+      if (!target.preview && target.snippets.length) target.preview = target.snippets[0];
+      target.aliases = target.aliases.slice(0, 8);
+      merged.push(target);
     }
 
     merged.sort((a, b) => b.score - a.score || b.count - a.count || a.name.localeCompare(b.name, 'zh'));
-    return { candidates: merged, excludedCount: excludedRoots.size };
+    const truncatedCount = Math.max(0, merged.length - 500);
+    return { candidates: merged.slice(0, 500), excludedCount, truncatedCount};
   }
 
   /** NPC 候选导入成条目时自动填的描述（只给用户看，不注入） */
@@ -930,21 +1703,12 @@
     const parts = ['NPC'];
     const wb = Array.isArray(c.worldbookEntries) && c.worldbookEntries[0];
     if (wb) parts.push(`世界书「${wb.worldbook}」`);
-    if (c.firstMessageId != null) parts.push(`第${c.firstMessageId}楼登场`);
+    if (c.firstMessageId!= null) parts.push(`第${c.firstMessageId}楼登场`);
     if (c.count > 1) parts.push(`出现${c.count}次`);
     if (Array.isArray(c.aliases) && c.aliases.length) parts.push(`别名：${c.aliases.join('、')}`);
     return parts.join(' · ');
   }
 
-  /** HTML 转义 */
-  function esc(s) {
-    return String(s == null ? '' : s)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
 
   /** 数值夹取 */
   function clamp(n, min, max) {
@@ -981,53 +1745,105 @@
     { group: 'Markdown 格式', title: '图像', desc: '光标在图片网址处', content: '![](|)' },
   ];
 
-  /* __TEST_SLICE_END__ */
-
-  /* ==================== 状态 ==================== */
-
-  const DEFAULT_SETTINGS = {
-    injectMode: 'append',        // append | replace | cursor
-    appendSeparator: 'newline',  // newline | space | none —— 仅追加模式用
-    autoCloseAfterInject: true,
-    showFloatingBall: true,
-    theme: 'auto',               // auto | dark | light
-    ballPosition: null,          // {x, y}
-    panelPosition: null,         // {x, y}
-    // v1.4.0 新增
-    sortMode: 'created',         // created | recent | frequent
-    hotkey: 'alt+p',             // off | alt+p | ctrl+shift+p | ctrl+.
-    autoBackup: true,            // 自动备份到酒馆 files（需酒馆助手 4.12+）
-    aiNpcExtract: false,         // AI 辅助 NPC 提取（默认关，会把文本发给当前模型）
-    backupFileName: '',          // uploadTavernFile 返回的实际备份文件名
-    lastBackupAt: 0,             // 上次备份成功的时间戳
+  // 规模上限（拒绝服务面，取值宽松不误伤正常用户；README 限制表同步）
+  const LIMITS = {
+    importFileBytes: 20 * 1024 * 1024,
+    importEntries: 20000,
+    entryTitle: 200,
+    entryDesc: 2000,
+    entryContent: 20000,
+    pasteNames: 5000,
   };
 
-  /** 把任意来源的设置规整成合法值（旧设置缺新字段、或被人手改坏时兜底） */
+  const DEFAULT_SETTINGS = {
+    injectMode: 'append',
+    appendSeparator: 'newline',
+    autoCloseAfterInject: true,
+    showFloatingBall: true,
+    theme: 'auto',
+    ballPosition: null,
+    panelPosition: null,
+    sortMode: 'created',
+    hotkey: 'alt+p',
+    autoBackup: true,
+    aiNpcExtract: false,
+    backupFileName: '',
+    lastBackupAt: 0,
+  };
+
+  /**
+   * 设置白名单重建：未知键不保留、布尔严格（"false" 字符串不算 true）、
+   * 时间戳设合理上限、位置只留 {x,y} 深拷贝；返回对象原型正常。
+   */
   function sanitizeSettings(raw) {
-    const s = Object.assign({}, DEFAULT_SETTINGS, raw && typeof raw === 'object' ? raw : {});
-    if (!['append', 'replace', 'cursor'].includes(s.injectMode)) s.injectMode = 'append';
-    if (!['newline', 'space', 'none'].includes(s.appendSeparator)) s.appendSeparator = 'newline';
-    if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = 'auto';
-    if (!['created', 'recent', 'frequent'].includes(s.sortMode)) s.sortMode = 'created';
-    if (!['off', 'alt+p', 'ctrl+shift+p', 'ctrl+.'].includes(s.hotkey)) s.hotkey = 'alt+p';
-    s.autoCloseAfterInject = s.autoCloseAfterInject !== false;
-    s.showFloatingBall = s.showFloatingBall !== false;
-    s.autoBackup = s.autoBackup !== false;
-    s.aiNpcExtract = s.aiNpcExtract === true;
-    // 备份文件名会拿去读/删酒馆 files：只接受不带路径的 .json 文件名，
-    // 防备份文件里夹带 ../ 之类路径删到别的存档文件
-    if (typeof s.backupFileName !== 'string'
-      || /[/\\]/.test(s.backupFileName)
-      || (s.backupFileName && !/\.json$/i.test(s.backupFileName))) {
-      s.backupFileName = '';
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const s = Object.assign({}, DEFAULT_SETTINGS);
+    const pickEnum = (key, values) => { if (values.includes(src[key])) s[key] = src[key]; };
+    pickEnum('injectMode', ['append', 'replace', 'cursor']);
+    pickEnum('appendSeparator', ['newline', 'space', 'none']);
+    pickEnum('theme', ['auto', 'dark', 'light']);
+    pickEnum('sortMode', ['created', 'recent', 'frequent']);
+    pickEnum('hotkey', ['off', 'alt+p', 'ctrl+shift+p', 'ctrl+.']);
+    for (const k of ['autoCloseAfterInject', 'showFloatingBall', 'autoBackup', 'aiNpcExtract']) {
+      if (typeof src[k] === 'boolean') s[k] = src[k];
     }
-    if (!Number.isFinite(s.lastBackupAt) || s.lastBackupAt < 0) s.lastBackupAt = 0;
+    if (validBackupFileName(src.backupFileName)) s.backupFileName = src.backupFileName;
+    else if (src.backupFileName === '') s.backupFileName = '';
+    const now = Date.now();
+    if (Number.isFinite(src.lastBackupAt) && src.lastBackupAt >= 0 && src.lastBackupAt <= now + 86400000) {
+      s.lastBackupAt = Math.floor(src.lastBackupAt);
+    }
     for (const k of ['ballPosition', 'panelPosition']) {
-      const p = s[k];
-      if (!p || typeof p !== 'object' || !Number.isFinite(p.x) || !Number.isFinite(p.y)) s[k] = null;
+      const pos = src[k];
+      if (pos && typeof pos === 'object' && !Array.isArray(pos)
+        && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        s[k] = { x: clamp(pos.x, -100000, 100000), y: clamp(pos.y, -100000, 100000) };
+      }
     }
     return s;
   }
+
+  /**
+   * 把导入文件解析成「每个池要导入哪些条目」。
+   * 被忽略的池/字段记进 warnings，调用方必须如实提示，不能悄悄丢。
+   */
+  function parseImportPayload(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    const out = { global: null, card: null, cardName: '', warnings: [] };
+    if ('global' in data) {
+      if (Array.isArray(data.global)) out.global = data.global;
+      else out.warnings.push('global 字段不是数组，已忽略通用池部分');
+    }
+    if ('card' in data) {
+      if (Array.isArray(data.card)) out.card = data.card;
+      else out.warnings.push('card 字段不是数组，已忽略本卡池部分');
+    }
+    if ('entries' in data) {
+      if (out.global === null && out.card === null && Array.isArray(data.entries)) {
+        out.global = data.entries;
+      } else if (Array.isArray(data.entries)) {
+        out.warnings.push('entries 字段与 global/card 并存，已忽略 entries');
+      } else {
+        out.warnings.push('entries 字段不是数组，已忽略');
+      }
+    }
+    if (typeof data.cardName === 'string') out.cardName = data.cardName;
+    else if ('cardName' in data) out.warnings.push('cardName 字段类型不对，已忽略');
+    for (const k of ['settings', 'importedWorldbookEntries']) {
+      if (k in data) out.warnings.push(`${k} 字段不会随条目导入，已忽略`);
+    }
+    const known = new Set(['__企鹅提词板__', '__企鹅提词板备份__', 'version', 'scriptVersion',
+      'source', 'backedUpAt', 'exportedAt', 'global', 'card', 'entries', 'cardName',
+      'settings', 'importedWorldbookEntries']);
+    const unknown = Object.keys(data).filter((k) => !known.has(k));
+    if (unknown.length) out.warnings.push(`未知字段已忽略：${unknown.slice(0, 5).join('、')}`);
+    if (out.global === null && out.card === null) return null;
+    return out;
+  }
+
+  /* __TEST_SLICE_END__ */
+
+  /* ==================== 状态 ==================== */
 
   /** 把设置里的分隔符名转成实际字符串 */
   const SEPARATOR_MAP = { newline: '\n', space: ' ', none: '' };
@@ -1042,12 +1858,46 @@
     groupFilter: null,           // null=全部，''=未分组，其余=分组名
     selectedId: null,            // 键盘导航当前选中的条目 id
     visibleIds: [],              // 当前列表里可见条目的 id 顺序（键盘导航用）
-    editingId: null,
     lastClosedAt: 0,
+    lastClosedSource: '',   // 关闭来源：outside=点击外部（防重开只针对它）
+    panelPrevFocus: null,
+    modalPrevFocus: null,
     openModalEl: null,
     openModalToken: 0,           // 当前弹窗的令牌，closeModal 靠它避免关错弹窗
     openModalOnClose: null,
+    openModalConfirmClose: null, // 脏表单关闭确认：返回提示文案表示需确认
+    modalStack: [],              // 设置子弹窗等叠层：关闭上层后恢复下层原 DOM/表单
+    flushSearch: null,
+    clearSearch: null,
   };
+
+  let disposed = false;
+  const pendingTimers = new Set();
+  /** 登记计时器，卸载/接管时统一清理；回调入口查 disposed */
+  function later(fn, ms) {
+    const id = setTimeout(() => {
+      pendingTimers.delete(id);
+      if (!disposed) fn();
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  }
+  function clearLater(id) {
+    if (id != null) {
+      clearTimeout(id);
+      pendingTimers.delete(id);
+    }
+  }
+  function clearAllTimers() {
+    for (const id of pendingTimers) clearTimeout(id);
+    pendingTimers.clear();
+  }
+  // AI 提取全局单飞状态
+  const aiExtractState = { seq: 0, generationId: '', running: false };
+  let scriptButtonEvent = null;
+  let scriptButtonRegistration = null;
+  let chatChangedRegistration = null;
+  let lastInjectGuard = { pool: '', id: '', at: 0 };
 
   /* ==================== 运行日志 ==================== */
 
@@ -1064,10 +1914,14 @@
     } catch (e) {
       time = '';
     }
-    logs.push({ time, level, msg: String(msg == null ? '' : msg) });
+    logs.push({ time, level, msg: sliceSafe(String(msg == null ? '' : msg), 500) });
     if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
-    if (level === 'error') logErrorCount++;
-    renderLogs();
+    const panel = doc.getElementById(PANEL_ID);
+    const box = panel && panel.querySelector('.rpt-logs');
+    const expanded = box && !box.classList.contains('rpt-collapsed');
+    if (level === 'error' && !expanded) logErrorCount++;
+    if (expanded) renderLogs();
+    else if (level === 'error') renderLogButton();
   }
 
   /** 把 console 风格的参数拼成一行可读文本 */
@@ -1090,26 +1944,70 @@
 
   /* ==================== 小工具 ==================== */
 
+  /** 视口尺寸：异常/非有限值时给兜底，位置计算不产 NaN */
+  function viewportW() {
+    try { const w = Number(host.innerWidth); return Number.isFinite(w) && w > 0 ? w : 1024; }
+    catch (e) { return 1024; }
+  }
+  function viewportH() {
+    try { const h = Number(host.innerHeight); return Number.isFinite(h) && h > 0 ? h : 768; }
+    catch (e) { return 768; }
+  }
+  /** thenable 挂 catch 防 unhandled rejection；非 thenable 原样返回 */
+  function guardThenable(value, label) {
+    try {
+      if (value && typeof value.then === 'function') {
+        Promise.resolve(value).catch((e) => logWarn(`${label || '异步接口'}失败`, e));
+      }
+    } catch (e) { logWarn(`${label || '异步接口'}失败`, e); }
+    return value;
+  }
+  /** 给可能挂死的接口调用加超时；迟到结果被丢弃且其拒绝已被处理 */
+  function callWithTimeout(fn, args, ms, label) {
+    let timer = null;
+    const promise = Promise.resolve().then(() => callApi(fn, ...(args || [])));
+    promise.catch(() => {});
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`${label || '接口调用'}超时（${Math.round(ms / 1000)} 秒）`);
+        err.isTimeout = true;
+        reject(err);
+      }, ms);
+    });
+    return Promise.race([promise, timeout]).then(
+      (v) => { clearTimeout(timer); return v; },
+      (e) => { clearTimeout(timer); throw e; },
+    );
+  }
+  const settingsSummary = () => `注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，悬浮球=${settings.showFloatingBall}，配色=${settings.theme}，排序=${settings.sortMode}，快捷键=${settings.hotkey}，自动备份=${settings.autoBackup}，AI提取=${settings.aiNpcExtract}`;
+
   function toast(msg, type = 'info') {
     try {
       const t = host.toastr || (typeof toastr !== 'undefined' ? toastr : null);
-      if (t && typeof t[type] === 'function') { t[type](msg); return; }
+      if (t && typeof t[type] === 'function') { guardThenable(t[type](msg, '', { escapeHtml: true }), 'toastr'); return; }
     } catch (e) { /* ignore */ }
     log(`[${type}] ${msg}`);
   }
 
-  /** 调用可能是异步的酒馆助手接口 */
+  /** 调用可能是异步的酒馆助手接口。只抛不记，错误由调用方统一记录 */
   function callApi(fn, ...args) {
-    try {
-      const r = fn(...args);
-      if (r && typeof r.then === 'function') {
-        return r.catch((e) => { logError('接口调用失败', e); throw e; });
-      }
-      return r;
-    } catch (e) {
-      logError('接口调用失败', e);
-      throw e;
+    return fn(...args);
+  }
+
+  /** 作废在途 AI 提取并尝试停止生成（特性检测，旧版助手没有就只作废结果） */
+  function cancelAiExtract(reason) {
+    if (!aiExtractState.running) return;
+    aiExtractState.seq++;
+    const id = aiExtractState.generationId;
+    aiExtractState.running = false;
+    aiExtractState.generationId = '';
+    if (id) {
+      try {
+        const stop = G('stopGenerationById') || GScript('stopGenerationById');
+        if (stop) guardThenable(stop(id), 'stopGenerationById');
+      } catch (e) { logWarn('停止 AI 生成失败', e); }
     }
+    log(`AI 提取已取消（${reason || '弹窗关闭'}）`);
   }
 
   /* __EL_SLICE_START__ */
@@ -1157,114 +2055,255 @@
   const poolName = (pool) => (pool === 'card' ? '本卡' : '通用');
 
   function emptyStore() {
-    return { version: 1, entries: [], importedWorldbookEntries: {} };
+    return { version: 1, entries: [], importedWorldbookEntries: Object.create(null) };
   }
 
-  // 读取异常标记：一旦读取出过问题，就禁止写盘，避免把真实数据覆盖成空
-  let dataReadFailed = false;
-  // 每个池这次是从哪个旧键（见 LEGACY_STORE_KEYS）读出来的，保存成功后要清掉那个旧键
+  // 读取异常标记分池：一池读坏只禁写该池，另一池照常可用
+  const dataReadFailed = { global: false, card: false };
+  const dataWriteBlockReason = { global: '', card: '' };
+  // 每个池这次是从哪个旧键读出来的，保存成功后清掉；删失败保留待清理标记
   const legacyKeyUsed = { global: '', card: '' };
+  const legacyCleanupPending = { global: false, card: false };
+  const legacyCleanupAttempted = { global: '', card: '' };   // 清理失败过的旧键，下次 loadAll/保存重试
+  const legacyCleanupInFlight = { global: false, card: false };
+  let savePendingCount = 0;
+  let mutatePendingCount = 0;
+
+  function markReadFailed(pool, reason, message, err) {
+    dataReadFailed[pool] = true;
+    dataWriteBlockReason[pool] = reason;
+    if (err) logError(message, err);
+    else logError(message);
+  }
+
+  /** 当前是否有角色卡上下文（区分「无卡」与其它读取错误） */
+  function cardContextState() {
+    try {
+      const fn = G('getCurrentCharacterName');
+      if (fn) {
+        const name = fn();
+        if (name) return { known: true, has: true };
+      }
+    } catch (e) { /* 继续看宿主上下文 */ }
+    try {
+      const st = host.SillyTavern;
+      if (st && typeof st.getContext === 'function') {
+        const ctx = st.getContext();
+        if (ctx) {
+          return { known: true, has: !!(ctx.groupId || ctx.characterId != null) };
+        }
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      const fn = G('getCurrentCharacterName');
+      if (fn && !fn()) return { known: true, has: false };
+    } catch (e) { /* ignore */ }
+    return { known: false, has: false };
+  }
+
+  function legacyCandidateScore(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return -1;
+    if (!Array.isArray(raw.entries)) return -1;
+    return raw.entries.filter((e) => e && typeof e === 'object'
+      && (typeof e.title === 'string' || typeof e.content === 'string')).length;
+  }
 
   /**
    * 读取某个池。返回 null 表示该池当前不可用（没有打开角色卡）。
+   * 局部脏数据（entries 非数组、settings/导入记录类型损坏、getVariables
+   * 返回非表或缺失但 insert 存在、store version>1）同样分池禁写。
    */
   function readStore(pool) {
+    legacyKeyUsed[pool] = '';
+    legacyCleanupPending[pool] = false;
+    // 上次清理失败的旧键若还在且新键已落盘，标记待清理（loadAll/下次保存重试，不成孤儿）
     const fn = G('getVariables');
-    if (!fn) return pool === 'card' ? null : emptyStore();
+    if (!fn) {
+      if (G('insertOrAssignVariables')) {
+        markReadFailed(pool, 'no-getter',
+          `getVariables 接口缺失但写入接口存在，已禁止写「${poolName(pool)}」池以防覆盖数据`);
+      }
+      return pool === 'card' ? null : emptyStore();
+    }
     try {
       const vars = callApi(fn, poolOption(pool));
       if (vars && typeof vars.then === 'function') {
-        // getVariables 按类型定义是同步的。真返回 Promise 说明环境异常，
-        // 此时绝不能当成"没有数据"——否则下一次保存会把真实数据整份覆盖掉。
-        dataReadFailed = true;
-        logError('getVariables 意外返回 Promise，已放弃本次读取以保护数据');
+        guardThenable(vars, 'getVariables');
+        markReadFailed(pool, 'promise', 'getVariables 意外返回 Promise，已放弃本次读取以保护数据');
         return pool === 'card' ? null : emptyStore();
       }
-      const table = vars || {};
+      if (!vars || typeof vars !== 'object' || Array.isArray(vars)) {
+        markReadFailed(pool, 'non-table',
+          `getVariables 返回的不是变量表（${Array.isArray(vars) ? 'array' : typeof vars}），已禁止写「${poolName(pool)}」池`);
+        return pool === 'card' ? null : emptyStore();
+      }
+      const table = vars;
       const rawValue = table[STORE_KEY];
-      // 键存在但类型不对（被别的工具改过、或旧版本双序列化成了字符串）：
-      // 同样不能当成"没有数据"，否则下一次保存会把真实数据整份覆盖掉
-      if (rawValue !== undefined && (rawValue === null || typeof rawValue !== 'object' || Array.isArray(rawValue))) {
-        dataReadFailed = true;
-        logError(`变量「${STORE_KEY}」的类型异常（${Array.isArray(rawValue) ? 'array' : typeof rawValue}），已禁止写盘以防覆盖。请在酒馆助手的变量管理器里检查`);
+      if (rawValue !== undefined && legacyCleanupAttempted[pool]
+        && table[legacyCleanupAttempted[pool]] !== undefined) {
+        legacyKeyUsed[pool] = legacyCleanupAttempted[pool];
+        legacyCleanupPending[pool] = true;
+      }
+      if (rawValue !== undefined
+        && (rawValue === null || typeof rawValue !== 'object' || Array.isArray(rawValue))) {
+        markReadFailed(pool, 'bad-type',
+          `变量「${STORE_KEY}」的类型异常（${Array.isArray(rawValue) ? 'array' : typeof rawValue}），已禁止写「${poolName(pool)}」池以防覆盖。请在酒馆助手的变量管理器里检查`);
         return pool === 'card' ? null : emptyStore();
       }
       let raw = rawValue;
       if (!raw) {
-        // 兼容旧版键名，读到就沿用，等保存成功后清掉
+        // 旧键迁移：比较有效条目数选候选，较新旧键为空/损坏时
+        // 不遮蔽较早旧键的真实数据；同分取较新的键
+        let best = null;
         for (const key of LEGACY_STORE_KEYS) {
           const legacy = table[key];
-          if (legacy && typeof legacy === 'object' && !Array.isArray(legacy)) {
-            raw = legacy;
-            legacyKeyUsed[pool] = key;
-            log(`检测到旧版数据（键名「${key}」），已自动接管`);
-            break;
-          }
+          const score = legacyCandidateScore(legacy);
+          if (score < 0) continue;
+          if (!best || score > best.score) best = { key, raw: legacy, score };
+        }
+        if (best) {
+          raw = best.raw;
+          legacyKeyUsed[pool] = best.key;
+          log(`检测到旧版数据（键名「${best.key}」），已自动接管`);
         }
       }
-      if (!raw || typeof raw !== 'object') return emptyStore();
-      const store = emptyStore();
-      store.version = Number.isFinite(raw.version) ? raw.version : 1;
-      store.entries = Array.isArray(raw.entries) ? raw.entries.map(normalizeEntry) : [];
-      if (raw.importedWorldbookEntries && typeof raw.importedWorldbookEntries === 'object') {
-        store.importedWorldbookEntries = raw.importedWorldbookEntries;
+      if (!raw || typeof raw !== 'object') {
+        dataReadFailed[pool] = false;
+        dataWriteBlockReason[pool] = '';
+        return emptyStore();
       }
-      if (raw.settings && typeof raw.settings === 'object') store.settings = raw.settings;
+      const store = emptyStore();
+      let dirty = '';
+      store.version = Number.isFinite(raw.version) ? raw.version : 1;
+      if (store.version > 1) {
+        dirty = 'future-version';
+        logError(`「${poolName(pool)}」池数据版本 ${store.version} 高于本脚本支持的 1，已拒绝写盘以防降级覆盖，请更新企鹅提词板`);
+        toast(`「${poolName(pool)}」池数据版本过新（v${store.version}），已拒绝写盘，请更新企鹅提词板`, 'error');
+      }
+      if ('entries' in raw && !Array.isArray(raw.entries)) {
+        dirty = dirty || 'bad-entries';
+        logError(`「${poolName(pool)}」池 entries 不是数组，已禁止写该池以防覆盖`);
+        store.entries = [];
+      } else {
+        store.entries = dedupeEntryIds((Array.isArray(raw.entries) ? raw.entries : []).map(normalizeEntry));
+      }
+      if ('importedWorldbookEntries' in raw && raw.importedWorldbookEntries !== undefined) {
+        const imp = raw.importedWorldbookEntries;
+        const impBad = !imp || typeof imp !== 'object' || Array.isArray(imp)
+          || Object.values(imp).some((v) => !Array.isArray(v) || v.some((n) => typeof n !== 'string'));
+        if (impBad) {
+          dirty = dirty || 'bad-imported';
+          logError(`「${poolName(pool)}」池 importedWorldbookEntries 类型损坏，已禁止写该池以防覆盖`);
+        }
+        store.importedWorldbookEntries = sanitizeImportedWorldbookEntries(imp);
+      }
+      if ('settings' in raw && raw.settings !== undefined) {
+        if (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings)) {
+          dirty = dirty || 'bad-settings';
+          logError(`「${poolName(pool)}」池 settings 类型损坏，已禁止写该池以防覆盖`);
+        } else {
+          store.settings = raw.settings;
+        }
+      }
+      if (dirty) {
+        dataReadFailed[pool] = true;
+        dataWriteBlockReason[pool] = dirty;
+      } else {
+        dataReadFailed[pool] = false;
+        dataWriteBlockReason[pool] = '';
+      }
       return store;
     } catch (e) {
-      // 没有打开角色卡时，角色卡变量会抛错——这是正常情况，不是读取失败
-      if (pool === 'card') return null;
-      // 通用池读失败绝不能当成"空数据"：loadAll 之后任何一次保存
-      // （包括拖面板、点条目这类顺带保存）都会把 entries 整份覆盖成空。
-      dataReadFailed = true;
-      logError('读取通用池变量失败，已禁止写盘以防覆盖数据', e);
+      if (pool === 'card') {
+        const ctx = cardContextState();
+        if (ctx.known && !ctx.has) {
+          log('没有打开角色卡，本卡池不可用');
+          dataReadFailed.card = false;
+          dataWriteBlockReason.card = '';
+          return null;
+        }
+        markReadFailed('card', 'read-error', '读取本卡池变量失败（不是无卡），已禁止写本卡池以防覆盖', e);
+        return null;
+      }
+      markReadFailed('global', 'read-error', '读取通用池变量失败，已禁止写通用池以防覆盖数据', e);
       return emptyStore();
     }
   }
 
+  function deepCloneFreeze(value) {
+    const clone = JSON.parse(JSON.stringify(value == null ? null : value));
+    const freeze = (v) => {
+      if (v && typeof v === 'object') {
+        for (const k of Object.keys(v)) freeze(v[k]);
+        Object.freeze(v);
+      }
+      return v;
+    };
+    return freeze(clone);
+  }
+
+  function buildStorePayload(pool, store) {
+    const payload = {
+      version: 1,
+      entries: store ? store.entries : [],
+      importedWorldbookEntries: sanitizeImportedWorldbookEntries(store && store.importedWorldbookEntries),
+    };
+    if (pool === 'global') payload.settings = settings;
+    return deepCloneFreeze(payload);
+  }
+
   /**
    * 真正写盘（内部实现，外部请用 saveStore）。
-   * 用 insertOrAssignVariables（只动自己的键），
-   * 绝不能用 replaceVariables——那会整体替换变量表，清掉其他脚本的数据。
+   * payload 在入队时已深拷贝冻结，队列等待期间的内存改动不会串进本次写入。
    */
-  async function writeStore(pool, capturedStore) {
-    if (dataReadFailed) {
-      toast('保存已阻止：之前的数据读取异常，刷新页面后再试', 'error');
+  async function writeStore(pool, capturedStore, payload) {
+    if (disposed) { logWarn('实例已卸载/被接管，本次写入已作废'); return false; }
+    if (dataReadFailed[pool]) {
+      toast(`保存已阻止：「${poolName(pool)}」池之前的数据读取异常，刷新页面后再试`, 'error');
       return false;
     }
     const fn = G('insertOrAssignVariables');
     if (!fn) { toast('保存失败：酒馆助手接口不可用', 'error'); return false; }
-
     const store = pool === 'card' ? cardStore : globalStore;
     if (!store) { toast('保存失败：数据池不可用（可能没有打开角色卡）', 'error'); return false; }
-
-    // 调用方（mutateStore）是在 await 之前捕获 store 并改它的；如果这期间
-    // CHAT_CHANGED 触发了 loadAll()，cardStore/globalStore 已经是新对象——
-    // 此时继续写会把新对象的内容落盘（旧改动从未落盘）却对外报成功。
-    // 所以这里必须校验引用，不一致就作废本次写入。
     if (capturedStore && capturedStore !== store) {
       logWarn('数据池已重载（聊天或角色卡切换），本次写入已作废');
       return false;
     }
-
-    const payload = {
-      version: 1,
-      entries: store.entries,
-      importedWorldbookEntries: store.importedWorldbookEntries,
-    };
-    if (pool === 'global') payload.settings = settings;
-
+    if (store.version > 1) {
+      toast(`保存已阻止：「${poolName(pool)}」池数据版本过新，请更新企鹅提词板`, 'error');
+      return false;
+    }
+    const finalPayload = payload || buildStorePayload(pool, store);
     try {
-      await callApi(fn, { [STORE_KEY]: payload }, poolOption(pool));
-      // 新键写成功后再清旧键，顺序不能反——万一清完写失败，数据就没了
+      await callApi(fn, { [STORE_KEY]: finalPayload }, poolOption(pool));
       const legacyKey = legacyKeyUsed[pool];
       if (legacyKey) {
-        legacyKeyUsed[pool] = '';
-        try {
+        const liveNow = pool === 'card' ? cardStore : globalStore;
+        if (liveNow !== store) {
+          legacyCleanupPending[pool] = true;
+          legacyCleanupAttempted[pool] = legacyKey;
+          logWarn(`数据池已切换，旧键「${legacyKey}」暂未清理（保留待清理标记）`);
+        } else {
           const del = G('deleteVariable');
-          if (del) await callApi(del, legacyKey, poolOption(pool));
-          log('已清理旧版数据键');
-        } catch (e) { /* 清不掉也无妨，下次读取仍会优先用新键 */ }
+          if (!del) {
+            legacyCleanupPending[pool] = true;
+            legacyCleanupAttempted[pool] = legacyKey;
+            logWarn(`deleteVariable 接口缺失，旧键「${legacyKey}」未清理（保留待清理标记）`);
+          } else {
+            try {
+              await callApi(del, legacyKey, poolOption(pool));
+              legacyKeyUsed[pool] = '';
+              legacyCleanupPending[pool] = false;
+              legacyCleanupAttempted[pool] = '';
+              log('已清理旧版数据键');
+            } catch (e) {
+              legacyCleanupPending[pool] = true;
+              legacyCleanupAttempted[pool] = legacyKey;
+              logWarn(`清理旧键「${legacyKey}」失败，保留待清理标记，下次 loadAll/保存再试`, e);
+            }
+          }
+        }
       }
       return true;
     } catch (e) {
@@ -1274,23 +2313,54 @@
     }
   }
 
-  // 写盘串行队列：点击条目这类操作是"即发即忘"地保存，
-  // 快速连点时如果并发写盘，先发的旧数据可能后落盘，把新数据盖掉。
+  // 写盘串行队列 + payload 入队时深拷贝冻结
   let saveChain = Promise.resolve();
-  /**
-   * @param {'global'|'card'} pool
-   * @param {object} [capturedStore] 改动发生在这个 store 上；传了就校验它是否还是当前池
-   */
   function saveStore(pool, capturedStore) {
+    const source = capturedStore || (pool === 'card' ? cardStore : globalStore);
+    const payload = buildStorePayload(pool, source);
+    savePendingCount++;
     const run = saveChain.then(
-      () => writeStore(pool, capturedStore),
-      () => writeStore(pool, capturedStore),
+      () => writeStore(pool, capturedStore, payload),
+      () => writeStore(pool, capturedStore, payload),
     );
     saveChain = run.then(() => {}, () => {});
-    return run;
+    return run.then(
+      (v) => { savePendingCount--; return v; },
+      (e) => { savePendingCount--; throw e; },
+    );
   }
 
-  /** 弹窗保存前的检查：数据池是否还是打开弹窗时那一个（切聊天/角色卡会换掉） */
+  /**
+   * 等保存落盘，超时只提示不回滚：写入已经发出，迟到落盘与回滚打架更危险。
+   * 超时后弹窗可关；迟到结果如实刷新（成功补备份，失败明确报错）。
+   */
+  const SAVE_TIMEOUT_MS = 10000;
+  function awaitSave(pool, capturedStore) {
+    const promise = saveStore(pool, capturedStore);
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), SAVE_TIMEOUT_MS);
+    });
+    return Promise.race([
+      promise.then((ok) => (ok ? 'ok' : 'fail'), () => 'fail'),
+      timeout,
+    ]).then((r) => {
+      clearTimeout(timer);
+      if (r === 'timeout') {
+        logWarn('保存超时（10 秒），写入可能仍在进行，未回滚；迟到落盘后会如实刷新');
+        toast('保存超时，写入可能仍在进行（未回滚），请稍候再操作', 'warning');
+        promise.then((ok) => {
+          if (disposed) return;
+          if (ok) { log('迟到保存已落盘'); scheduleAutoBackup(); renderAll(); }
+          else { logError('迟到保存最终失败，内存数据与存档可能不一致，请刷新确认'); toast('迟到保存最终失败，请刷新页面确认数据', 'error'); }
+        }, () => {});
+        return { ok: false, timedOut: true };
+      }
+      return { ok: r === 'ok', timedOut: false };
+    });
+  }
+
+  /** 弹窗保存前的检查：数据池是否还是打开弹窗时那一个 */
   function storeStillValid(pool, captured) {
     const live = pool === 'card' ? cardStore : globalStore;
     if (!live || live !== captured) {
@@ -1300,23 +2370,41 @@
     return true;
   }
 
-  /**
-   * 对某个池做一次「改动 → 保存 → 失败回滚」的原子操作。
-   * 所有写盘路径都必须走这里：先改内存再保存，保存失败就把内存还原，
-   * 否则会留下"界面显示已改、磁盘上没改"的幽灵状态，后续任何一次保存都会把它落盘。
-   * @param {(store: object) => void} mutator 在 store 上做改动；抛错则自动回滚
-   */
-  async function mutateStore(pool, mutator) {
-    const live = pool === 'card' ? cardStore : globalStore;
-    if (!live) { toast('保存失败：数据池不可用', 'error'); return { ok: false, reason: 'no-store' }; }
+  // mutateStore 事务串行化：快照→mutator→保存→回滚整段进同一 mutex，
+  // 并发两次操作时第一次失败回滚不会抹掉第二次的改动
+  let mutateChain = Promise.resolve();
+  function mutateStore(pool, mutator, opts = {}) {
+    mutatePendingCount++;
+    const run = mutateChain.then(
+      () => mutateStoreInner(pool, mutator, opts),
+      () => mutateStoreInner(pool, mutator, opts),
+    );
+    mutateChain = run.then(() => {}, () => {});
+    return run.then(
+      (v) => { mutatePendingCount--; return v; },
+      (e) => { mutatePendingCount--; throw e; },
+    );
+  }
 
+  async function mutateStoreInner(pool, mutator, opts) {
+    if (disposed) return { ok: false, reason: 'disposed' };
+    const live = pool === 'card' ? cardStore : globalStore;
+    if (!live) {
+      if (!opts.quiet) toast('保存失败：数据池不可用', 'error');
+      return { ok: false, reason: 'no-store' };
+    }
+    if (opts.expectedStore && opts.expectedStore !== live) {
+      logWarn('数据池已切换，本次改动已作废');
+      return { ok: false, reason: 'store-changed' };
+    }
     const snapshotEntries = live.entries.map((e) => JSON.parse(JSON.stringify(e)));
-    const snapshotImported = JSON.parse(JSON.stringify(live.importedWorldbookEntries || {}));
+    const snapshotImported = sanitizeImportedWorldbookEntries(
+      JSON.parse(JSON.stringify(live.importedWorldbookEntries || {})),
+    );
     const rollback = () => {
       live.entries = snapshotEntries;
       live.importedWorldbookEntries = snapshotImported;
     };
-
     try {
       mutator(live);
     } catch (e) {
@@ -1325,29 +2413,58 @@
       toast('操作失败：' + (e && e.message ? e.message : e), 'error');
       return { ok: false, reason: 'mutator-error' };
     }
-
-    // 把捕获的 store 传下去：写盘时会校验它是否还是当前池。
-    // 若这期间切了聊天/角色卡（loadAll 换了对象），写盘会作废并返回失败，
-    // 我们据此回滚内存，用户看到的是"失败"而不是假的"已保存"。
-    const ok = await saveStore(pool, live);
-    if (!ok) {
+    const saveRes = await awaitSave(pool, live);
+    if (!saveRes.ok) {
+      if (saveRes.timedOut) return { ok: false, reason: 'save-timeout' };   // 不回滚，见 awaitSave
       rollback();
       return { ok: false, reason: 'save-failed' };
     }
-    // 条目有变更：安排一次防抖自动备份；同时旧的删除撤销条作废
-    // （删除/撤销自身走 mutateStore 时会用 undoGuard 挡住后者）
-    scheduleAutoBackup();
-    if (!undoGuard) clearUndoBar();
+    if (!opts.skipBackup) scheduleAutoBackup();
+    if (!undoGuard && !opts.keepUndo) clearUndoBar();
     return { ok: true };
+  }
+
+  function retryLegacyCleanup(pool) {
+    const key = legacyCleanupAttempted[pool];
+    if (!key || !legacyCleanupPending[pool] || legacyCleanupInFlight[pool]) return;
+    const del = G('deleteVariable');
+    if (!del) return;
+    legacyCleanupInFlight[pool] = true;
+    callWithTimeout(del, [key, poolOption(pool)], 30000, 'deleteVariable').then(() => {
+      if (legacyCleanupAttempted[pool] === key) {
+        legacyCleanupAttempted[pool] = '';
+        legacyCleanupPending[pool] = false;
+        if (legacyKeyUsed[pool] === key) legacyKeyUsed[pool] = '';
+        log('已重试清理旧版数据键');
+      }
+    }, (e) => logWarn(`重试清理旧键「${key}」仍失败，下次再试`, e))
+      .then(() => { legacyCleanupInFlight[pool] = false; });
   }
 
   function loadAll() {
     globalStore = readStore('global') || emptyStore();
     cardStore = readStore('card');
+    retryLegacyCleanup('global');
+    retryLegacyCleanup('card');
     settings = sanitizeSettings(globalStore.settings);
-    // 用户手动切过页签就尊重他的选择，否则自动挑可用的池
     if (!state.poolPinned) state.pool = cardStore ? 'card' : 'global';
     else if (!cardStore && state.pool === 'card') state.pool = 'global';
+  }
+
+  /** 设置小改动事务：捕获旧值与 store 身份，写盘失败/身份变化回滚 */
+  async function persistSettingsChange(apply, rollback) {
+    const captured = globalStore;
+    const oldSettings = settings;
+    apply(settings);
+    const saveRes = await awaitSave('global', captured);
+    if (saveRes.timedOut) return false;   // 不回滚，迟到落盘如实刷新
+    const ok = saveRes.ok;
+    if (!ok || globalStore !== captured) {
+      if (settings === oldSettings) rollback(settings);
+      logWarn('设置改动保存失败，已回滚内存设置');
+      return false;
+    }
+    return true;
   }
 
   const currentStore = () => (state.pool === 'card' ? cardStore : globalStore);
@@ -1359,7 +2476,31 @@
   /* ==================== 输入框注入 ==================== */
   /* __INJECT_SLICE_START__ */
 
-  /** 降级查找输入框（快速回复等扩展可能替换掉整个输入栏） */
+  let sendTextareaEverFocused = false;
+  let clipboardFallbackSeq = 0;
+  function noteSendTextareaFocus() { sendTextareaEverFocused = true; }
+
+  function isUsableTextarea(node) {
+    if (!node || node.tagName !== 'TEXTAREA') return false;
+    if (node.disabled || node.readOnly) return false;
+    if (node.isConnected === false) return false;
+    // 可见性：offsetParent 或 getClientRects 任一表明可见；
+    // 两个属性都不存在的测试替身按可用处理（真实浏览器都有）
+    const hasRects = typeof node.getClientRects === 'function';
+    if (hasRects || 'offsetParent' in node) {
+      let visible = !!node.offsetParent;
+      if (!visible && hasRects) {
+        try {
+          const rects = node.getClientRects();
+          visible = !!rects && rects.length > 0;
+        } catch (e) { visible = false; }
+      }
+      if (!visible) return false;
+    }
+    return true;
+  }
+
+  /** 逐级查找输入框，不合格（禁用/只读/脱离/隐藏）继续下一级 */
   function findSendTextarea() {
     const tries = [
       '#send_textarea',
@@ -1369,90 +2510,196 @@
     ];
     for (const sel of tries) {
       try {
-        const node = doc.querySelector(sel);
-        if (node) return node;
+        const nodes = typeof doc.querySelectorAll === 'function'
+          ? doc.querySelectorAll(sel)
+          : [doc.querySelector(sel)];
+        for (const node of nodes || []) {
+          if (isUsableTextarea(node)) return node;
+        }
       } catch (e) { /* ignore */ }
     }
     return null;
   }
 
   /**
-   * 复制文本到剪贴板。返回 Promise<boolean>：只有任一通道确认成功才 resolve(true)；
-   * 两条通道都失败时先调 onFail（不传就弹错误提示）再 resolve(false)。
-   * @param {() => void} [onFail] 两条通道都复制失败时的处理。
-   * 显示"已复制"的调用方必须等 Promise 结果再报成功，不能同步乐观报告：
-   * 异步通道的失败同步抓不到，先报成功再失败就会出现成功与失败提示并存。
+   * 复制文本到剪贴板。返回 Promise<boolean>，只有确认成功才 resolve(true)。
+   * legacy execCommand 路径 finally 移除临时 textarea 并恢复原焦点/选区。
    */
   function copyToClipboard(text, onFail) {
     const fail = typeof onFail === 'function' ? onFail : () => toast('复制到剪贴板失败，请手动复制', 'error');
-    /** 老式兜底：临时 textarea + execCommand('copy') */
     const legacy = () => {
+      let ta = null;
+      const prevFocus = doc.activeElement || null;
+      const prevSel = prevFocus && typeof prevFocus.selectionStart === 'number'
+        ? [prevFocus.selectionStart, prevFocus.selectionEnd] : null;
       try {
-        const ta = doc.createElement('textarea');
+        ta = doc.createElement('textarea');
         ta.value = text;
         ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
         doc.body.appendChild(ta);
         ta.select();
-        const ok = doc.execCommand('copy');
-        ta.remove();
-        return !!ok;
+        return !!doc.execCommand('copy');
       } catch (e) {
         return false;
+      } finally {
+        try { if (ta) ta.remove(); } catch (e) { /* ignore */ }
+        try {
+          if (prevFocus && typeof prevFocus.focus === 'function') {
+            prevFocus.focus();
+            if (prevSel && typeof prevFocus.setSelectionRange === 'function') {
+              prevFocus.setSelectionRange(prevSel[0], prevSel[1]);
+            }
+          }
+        } catch (e) { /* ignore */ }
       }
     };
     const finish = (ok) => {
       if (!ok) fail();
       return ok;
     };
-
     try {
       const cb = host.navigator && host.navigator.clipboard;
       if (cb && typeof cb.writeText === 'function') {
         const p = cb.writeText(text);
+        // 返回非 Promise/假值不当成功，走 execCommand 兜底；3 秒超时同样兜底
         if (p && typeof p.then === 'function') {
-          // 异步通道失败时退回 execCommand，两条都失败才算失败
-          return p.then(() => true, () => finish(legacy()));
+          let timer = null;
+          const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), 3000); });
+          return Promise.race([
+            Promise.resolve(p).then((v) => (v === false ? 'fail' : 'ok'), () => 'fail'),
+            timeout,
+          ]).then((r) => {
+            clearTimeout(timer);
+            return r === 'ok' ? true : finish(legacy());
+          });
         }
-        return Promise.resolve(true);
       }
     } catch (e) { /* 落到 legacy */ }
     return Promise.resolve(finish(legacy()));
   }
 
+  const normalizeNewlines = (v) => String(v == null ? '' : v).replace(/\r\n?/g, '\n');
+
   /**
-   * 把文本注入酒馆输入框。
-   * 写法与 SillyTavern 官方一致（/setinput、/impersonate、发送后清空三处都这么写）：
-   *   设 value → 派发 input 事件 → focus → setSelectionRange
+   * 把文本注入酒馆输入框。优先 focus+选区+execCommand('insertText') 保 undo，
+   * 该路径不手动派发 input（浏览器自带）；失败回退 value 赋值并派发 input。
+   * focus/setSelectionRange 失败只记 warn，不改变注入成功判定。
    */
-  function injectToInputBox(text, cursor, mode, separator) {
-    const ta = findSendTextarea();
-    if (!ta) {
-      // 复制结果要等确认后才能报：异步通道失败时不能先说"已复制"
-      copyToClipboard(text).then((ok) => {
-        logError(`未找到酒馆输入框（试过 #send_textarea / #nonQRFormItems / #send_form / #form_sheld），${ok ? '已复制到剪贴板' : '复制也失败'}`);
+  function injectToInputBox(text, cursor, mode, separator, isRetry) {
+    const rawText = String(text == null ? '' : text);
+    const normText = normalizeNewlines(rawText);
+    let normCursor = Number.isFinite(cursor) ? cursor : normText.length;
+    if (rawText !== normText) {
+      normCursor = normalizeNewlines(rawText.slice(0, Math.max(0, normCursor))).length;
+    }
+    const clipboardFallback = () => {
+      const seq = ++clipboardFallbackSeq;
+      copyToClipboard(normText, () => {}).then((ok) => {
+        if (seq !== clipboardFallbackSeq) return;
+        logError(`未找到可用酒馆输入框（试过 #send_textarea / #nonQRFormItems / #send_form / #form_sheld），${ok ? '已复制到剪贴板' : '复制也失败'}`);
         toast(ok ? '未找到输入框，已复制到剪贴板' : '未找到输入框，注入失败', ok ? 'warning' : 'error');
       });
       return false;
+    };
+
+    const ta = findSendTextarea();
+    if (!ta) return clipboardFallback();
+
+    const oldValue = normalizeNewlines(ta.value);
+    let selStart = typeof ta.selectionStart === 'number' ? ta.selectionStart : oldValue.length;
+    let selEnd = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : selStart;
+    // cursor 模式从未聚焦过输入框时退化为插入到末尾（选区是默认值，不可信）
+    const everFocused = sendTextareaEverFocused || ta.focused === true
+      || (doc.activeElement && doc.activeElement === ta);
+    if (mode === 'cursor' && !everFocused) {
+      selStart = oldValue.length;
+      selEnd = oldValue.length;
+    }
+    const built = buildInjectedValue(oldValue, selStart, selEnd, normText, normCursor, mode, separator);
+
+    const tryFocus = () => {
+      try { ta.focus(); sendTextareaEverFocused = true; }
+      catch (e) { logWarn('注入时聚焦输入框失败', e); }
+    };
+    const trySelect = (start, end) => {
+      try {
+        if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(start, end);
+      } catch (e) { logWarn('注入时设置光标失败', e); }
+    };
+    const valueMatches = () => normalizeNewlines(ta.value) === built.value;
+
+    // 纯光标移动：值不变，只聚焦并放光标
+    if (built.value === oldValue) {
+      tryFocus();
+      trySelect(built.cursor, built.cursor);
+      return true;
     }
 
-    const selStart = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
-    const selEnd = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : selStart;
-    const built = buildInjectedValue(ta.value, selStart, selEnd, text, cursor, mode, separator);
+    // 计算最小替换区间（公共前后缀），insertText 只替换这一段，保 undo
+    let prefix = 0;
+    while (prefix < oldValue.length && prefix < built.value.length
+      && oldValue[prefix] === built.value[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < oldValue.length - prefix && suffix < built.value.length - prefix
+      && oldValue[oldValue.length - 1 - suffix] === built.value[built.value.length - 1 - suffix]) suffix++;
+    const rangeStart = prefix;
+    const rangeEnd = oldValue.length - suffix;
+    const replacement = built.value.slice(prefix, built.value.length - suffix);
 
+    let inserted = false;
+    try {
+      tryFocus();
+      trySelect(rangeStart, rangeEnd);
+      if (typeof doc.execCommand === 'function'
+        && doc.execCommand('insertText', false, replacement)
+        && valueMatches()) {
+        inserted = true;
+      }
+    } catch (e) {
+      logWarn('insertText 注入失败，回退 value 赋值', e);
+    }
+    if (inserted) {
+      trySelect(built.cursor, built.cursor);
+      return true;
+    }
+
+    // 回退路径顺序：value → focus → setSelectionRange → input
     try {
       ta.value = built.value;
-      // 让酒馆同步内部状态（高度自适应、自动补全、其他扩展）
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-      ta.focus();
-      if (typeof ta.setSelectionRange === 'function') {
-        ta.setSelectionRange(built.cursor, built.cursor);
-      }
-      return true;
     } catch (e) {
       logError('注入失败', e);
       toast('注入失败：' + (e && e.message ? e.message : e), 'error');
       return false;
     }
+    if (!valueMatches()) {
+      logWarn('注入后校验 value 不一致，降级剪贴板');
+      return clipboardFallback();
+    }
+    tryFocus();
+    trySelect(built.cursor, built.cursor);
+    try {
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch (e) {
+      logWarn('派发 input 事件失败', e);
+    }
+    // input 派发后复核：节点脱离则重新找输入框重试一次或降级剪贴板；
+    // value 被改写时光标夹紧记 warn
+    if (ta.isConnected === false) {
+      if (!isRetry) {
+        const next = findSendTextarea();
+        if (next && next !== ta) {
+          return injectToInputBox(normText, normCursor, mode, separator, true);
+        }
+      }
+      logWarn('注入后输入框已脱离文档，降级剪贴板');
+      return clipboardFallback();
+    }
+    if (!valueMatches()) {
+      const clamped = Math.min(built.cursor, normalizeNewlines(ta.value).length);
+      logWarn('input 事件后输入框内容被改写，光标已夹紧');
+      trySelect(clamped, clamped);
+    }
+    return true;
   }
   /* __INJECT_SLICE_END__ */
 
@@ -1467,25 +2714,34 @@
 
   /** 点击条目 → 注入 */
   function injectEntry(entry) {
-    if (!entry) return;
+    if (!entry || disposed) return;
+    // 同条目 300ms 防重：防双击穿透/重复注入
+    const nowMs = Date.now();
+    if (lastInjectGuard.pool === state.pool && lastInjectGuard.id === entry.id
+      && nowMs - lastInjectGuard.at < 300) return;
     const parsed = parseContent(entry.content);
-    if (!parsed.text) {
+    // 纯光标标记条目（内容只有 |）放行：只移动光标/加分隔符
+    const pureCursor = !parsed.text && /(^|[^\\])\|/.test(String(entry.content || ''));
+    if (!parsed.text && !pureCursor) {
       logWarn(`条目「${entry.title}」没有注入内容，已跳过`);
       toast('这个条目还没有注入内容', 'warning');
       return;
     }
+    lastInjectGuard = { pool: state.pool, id: entry.id, at: nowMs };
 
-    // {{char}} / {{user}} 只在注入内容里展开，标题和描述不展开；
-    // 取不到名字时原样保留并记日志，绝不把占位符吞掉
     const expanded = expandPlaceholders(parsed.text, parsed.cursor, {
       char: getCurrentCardName(),
       user: getCurrentPersonaNameSafe(),
     });
     if (expanded.missing.length) {
-      logWarn(`占位符 ${expanded.missing.map((k) => `{{${k}}}`).join('、')} 取不到对应名字，已原样注入`);
+      const names = expanded.missing.map((k) => `{{${k}}}`).join('、');
+      logWarn(`占位符 ${names} 取不到对应名字，已原样注入`);
+      toast(`占位符 ${names} 取不到对应名字，已原样注入`, 'warning');
     }
 
     const mode = settings.injectMode;
+    const pool = state.pool;
+    const capturedStore = currentStore();
     const ok = injectToInputBox(
       expanded.text,
       expanded.cursor,
@@ -1494,25 +2750,20 @@
     );
     if (!ok) return;
 
-    const prevUseCount = entry.useCount || 0;
-    const prevLastUsedAt = entry.lastUsedAt || 0;
-    entry.useCount = prevUseCount + 1;
-    entry.lastUsedAt = Date.now();
-    // 保存失败就把计数还原，免得内存里是新值、磁盘上是旧值，
-    // 还被自动备份把没落盘的计数备走
-    saveStore(state.pool).then((saved) => {
-      if (saved) scheduleAutoBackup();
-      else {
-        entry.useCount = prevUseCount;
-        entry.lastUsedAt = prevLastUsedAt;
-      }
-    });
+    // 注入计数走 mutateStore 同一事务队列，失败自动回滚
+    const entryId = entry.id;
+    void mutateStore(pool, (live) => {
+      const target = live.entries.find((x) => x.id === entryId);
+      if (!target) return;
+      target.useCount = (target.useCount || 0) + 1;
+      target.lastUsedAt = Date.now();
+    }, { expectedStore: capturedStore, quiet: true });
     clearUndoBar();
 
-    log(`注入「${entry.title || '（无标题）'}」：模式=${mode}，光标=${expanded.cursor}，内容=${JSON.stringify(expanded.text)}`);
+    log(`注入「${sliceSafe(entry.title || '（无标题）', 80)}」：模式=${mode}，光标=${expanded.cursor}，长度=${expanded.text.length}，内容预览=${JSON.stringify(sliceSafe(expanded.text, 80))}`);
     setStatus(`已注入：${entry.title || '（无标题）'}`);
-    if (settings.autoCloseAfterInject) closePanel();
-    else renderList();   // 面板还开着时刷新最近/频率排序与选中态
+    if (settings.autoCloseAfterInject) closePanel('inject');
+    // 注入不改变 created 顺序，其余排序也不立即重排：跳过全量重渲，避免列表跳动
   }
 
   /* ==================== 样式 ==================== */
@@ -1525,8 +2776,8 @@
   --rpt-fg: #e2dfd7;
   --rpt-muted: #8b93a7;
   --rpt-border: #383e4d;
-  --rpt-accent: #7c5cff;
-  --rpt-danger: #d9534f;
+  --rpt-accent: #6440e0;
+  --rpt-danger: #c23b37;
   /* kbd 用独立配色：深色主题下 muted 灰在深底上对比度不够 */
   --rpt-key: #333a47;
   --rpt-key-fg: #f0eee8;
@@ -1534,7 +2785,10 @@
   z-index: 99991;
   width: 420px;
   max-width: calc(100vw - 16px);
+  max-height: 560px;
+  max-height: calc(100vh - 60px);
   max-height: min(560px, calc(100vh - 60px));
+  max-height: min(560px, calc(100dvh - 60px));
   display: flex;
   flex-direction: column;
   background: var(--rpt-bg);
@@ -1562,7 +2816,7 @@
 #${PANEL_ID} .rpt-head {
   display: flex; align-items: center; gap: 8px;
   padding: 9px 10px; border-bottom: 1px solid var(--rpt-border);
-  cursor: grab; user-select: none; flex: 0 0 auto;
+  cursor: grab; user-select: none; flex: 0 0 auto; touch-action: none;
 }
 #${PANEL_ID} .rpt-head.rpt-dragging { cursor: grabbing; }
 #${PANEL_ID} .rpt-brand { font-weight: 600; white-space: nowrap; }
@@ -1577,7 +2831,7 @@
 #${PANEL_ID} .rpt-tab:disabled { opacity: .4; cursor: not-allowed; }
 #${PANEL_ID} .rpt-head-actions { display: flex; gap: 2px; flex: 0 0 auto; }
 #${PANEL_ID} .rpt-icon {
-  width: 26px; height: 26px; display: flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px; display: flex; align-items: center; justify-content: center;
   border: none; background: transparent; color: var(--rpt-muted);
   border-radius: 6px; cursor: pointer; font-size: 14px; line-height: 1; padding: 0;
 }
@@ -1599,8 +2853,10 @@
 #${PANEL_ID} .rpt-chips {
   flex: 0 0 auto; display: flex; gap: 4px; flex-wrap: wrap;
   padding: 6px 10px; border-bottom: 1px solid var(--rpt-border);
+  max-height: 76px; overflow-y: auto; overscroll-behavior: contain;
 }
 #${PANEL_ID} .rpt-chip {
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis; unicode-bidi: isolate;
   padding: 2px 9px; border-radius: 999px; cursor: pointer;
   border: 1px solid var(--rpt-border); background: transparent;
   color: var(--rpt-muted); font: inherit; font-size: 12px; white-space: nowrap;
@@ -1620,26 +2876,30 @@
   border: 1px solid transparent;
 }
 #${PANEL_ID} .rpt-item:hover { background: var(--rpt-hover); border-color: var(--rpt-border); }
-#${PANEL_ID} .rpt-item.rpt-flash { background: var(--rpt-accent); }
 /* 键盘导航选中态：左边一条强调色 + 底色，和单纯 hover 区分开 */
 #${PANEL_ID} .rpt-item.rpt-selected {
   background: var(--rpt-hover); border-color: var(--rpt-accent);
   box-shadow: inset 3px 0 0 var(--rpt-accent);
 }
 #${PANEL_ID} .rpt-group-tag {
+  unicode-bidi: isolate;
   margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px;
-  font-weight: 400; background: var(--rpt-key); color: var(--rpt-muted);
+  font-weight: 400; background: var(--rpt-key); color: var(--rpt-key-fg);
   vertical-align: 1px;
 }
 #${PANEL_ID} .rpt-item-main { flex: 1 1 auto; min-width: 0; }
-#${PANEL_ID} .rpt-item-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#${PANEL_ID} .rpt-item-title { unicode-bidi: isolate; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #${PANEL_ID} .rpt-item-desc {
   font-size: 12px; color: var(--rpt-muted); margin-top: 1px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-#${PANEL_ID} .rpt-item-actions { display: flex; gap: 2px; flex: 0 0 auto; opacity: 0; transition: opacity .12s; }
+#${PANEL_ID} .rpt-item-actions { display: flex; gap: 2px; flex: 0 0 auto; opacity: 0; pointer-events: none; transition: opacity .12s; }
 #${PANEL_ID} .rpt-item:hover .rpt-item-actions,
-#${PANEL_ID} .rpt-item.rpt-selected .rpt-item-actions { opacity: 1; }
+#${PANEL_ID} .rpt-item:focus-within .rpt-item-actions,
+#${PANEL_ID} .rpt-item.rpt-selected .rpt-item-actions { opacity: 1; pointer-events: auto; }
+@media (hover: none) {
+  #${PANEL_ID} .rpt-item-actions { opacity: 1; pointer-events: auto; }
+}
 /* 置顶按钮：已置顶的常显（当状态标记用），未置顶的跟其他操作一起 hover 才显 */
 #${PANEL_ID} .rpt-item-actions .rpt-pin { opacity: .45; filter: grayscale(1); }
 #${PANEL_ID} .rpt-item.rpt-pinned .rpt-item-actions { opacity: 1; }
@@ -1651,7 +2911,7 @@
   background: var(--rpt-card); border-top: 1px solid var(--rpt-border);
 }
 #${PANEL_ID} .rpt-undo-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#${PANEL_ID} .rpt-item-actions .rpt-icon { width: 24px; height: 24px; font-size: 13px; }
+#${PANEL_ID} .rpt-item-actions .rpt-icon { width: 36px; height: 36px; font-size: 14px; }
 #${PANEL_ID} .rpt-item-actions .rpt-del:hover { background: var(--rpt-danger); color: #fff; }
 #${PANEL_ID} .rpt-empty { padding: 26px 16px; text-align: center; color: var(--rpt-muted); font-size: 12px; line-height: 1.9; }
 #${PANEL_ID} .rpt-empty kbd, #${PANEL_ID} .rpt-notice kbd {
@@ -1710,7 +2970,7 @@
 #${PANEL_ID} .rpt-btn.rpt-danger { background: var(--rpt-danger); border-color: transparent; color: #fff; }
 
 #${BALL_ID} {
-  position: fixed; z-index: 999990;
+  position: fixed; z-index: 99990;
   width: 46px; height: 46px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
   font-size: 21px; line-height: 1;
@@ -1720,9 +2980,16 @@
   cursor: grab; user-select: none; touch-action: none;
 }
 #${BALL_ID}.rpt-dragging { cursor: grabbing; }
+#${BALL_ID}.rpt-light, #${ENTRY_ID}.rpt-light {
+  background: rgba(255,255,255,.94); color: #2c2c2e;
+  border-color: rgba(0,0,0,.16);
+}
+#${BALL_ID}:focus-visible, #${ENTRY_ID}:focus-visible {
+  outline: 2px solid #6440e0; outline-offset: 2px;
+}
 
 .rpt-modal-mask {
-  position: fixed; inset: 0; z-index: 99999;
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0; inset: 0; z-index: 99999;
   background: rgba(0,0,0,.5);
   display: flex; align-items: center; justify-content: center;
 }
@@ -1733,11 +3000,11 @@
   --rpt-fg: #e2dfd7;
   --rpt-muted: #8b93a7;
   --rpt-border: #383e4d;
-  --rpt-accent: #7c5cff;
-  --rpt-danger: #d9534f;
+  --rpt-accent: #6440e0;
+  --rpt-danger: #c23b37;
   --rpt-key: #333a47;
   --rpt-key-fg: #f0eee8;
-  width: min(560px, 94vw); max-height: 88vh; overflow: auto;
+  width: 94vw; max-width: 560px; width: min(560px, 94vw); max-height: 88vh; max-height: 88dvh; overflow: auto;
   background: var(--rpt-bg); color: var(--rpt-fg);
   border: 1px solid var(--rpt-border); border-radius: 12px;
   padding: 16px 18px;
@@ -1785,8 +3052,9 @@
 @keyframes rpt-blink { 50% { opacity: 0; } }
 .rpt-modal .rpt-actions {
   display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px;
+  flex-wrap: wrap; position: sticky; bottom: -16px; padding: 10px 0 2px;
+  background: var(--rpt-bg);
 }
-.rpt-modal .rpt-actions.rpt-split { justify-content: space-between; }
 .rpt-modal .rpt-btn {
   padding: 6px 14px; border-radius: 7px; cursor: pointer; font: inherit;
   background: var(--rpt-card); color: var(--rpt-fg); border: 1px solid var(--rpt-border);
@@ -1810,7 +3078,7 @@
 .rpt-modal .rpt-check-item.rpt-exists { opacity: .5; cursor: not-allowed; }
 .rpt-modal .rpt-check-item input { margin-top: 3px; flex: 0 0 auto; }
 .rpt-modal .rpt-check-main { min-width: 0; flex: 1 1 auto; }
-.rpt-modal .rpt-check-name { font-weight: 600; }
+.rpt-modal .rpt-check-name { unicode-bidi: isolate; font-weight: 600; }
 .rpt-modal .rpt-check-preview {
   font-size: 11.5px; color: var(--rpt-muted); margin-top: 1px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1828,7 +3096,7 @@
 }
 .rpt-modal .rpt-tag {
   margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px;
-  font-weight: 400; background: var(--rpt-key); color: var(--rpt-muted);
+  font-weight: 400; background: var(--rpt-key); color: var(--rpt-key-fg);
 }
 .rpt-modal .rpt-danger-zone {
   border: 1px solid var(--rpt-danger); border-radius: 8px;
@@ -1841,21 +3109,61 @@
   background: var(--rpt-card); color: var(--rpt-muted); border: 1px solid var(--rpt-border);
 }
 .rpt-modal .rpt-tab.rpt-active { background: var(--rpt-accent); color: #fff; border-color: transparent; }
+@media (max-width: 430px) {
+  #${PANEL_ID} .rpt-brand { display: none; }
+  #${PANEL_ID} .rpt-search, .rpt-modal .rpt-input, .rpt-modal .rpt-textarea { font-size: 16px; }
+}
+@media (max-width: 340px) {
+  #${PANEL_ID} .rpt-tab { padding: 3px 6px; }
+  #${PANEL_ID} .rpt-head { gap: 4px; padding: 8px 6px; }
+}
 `;
 
+  function parseCssColor(value) {
+    const v = String(value || '').trim();
+    let m = v.match(/rgba?\(\s*([\d.]+)[ ,]+([\d.]+)[ ,]+([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i);
+    if (m) {
+      let alpha = m[4] === undefined ? 1 : parseFloat(m[4]);
+      if (String(m[4] || '').endsWith('%')) alpha /= 100;
+      return { r: +m[1], g: +m[2], b: +m[3], alpha };
+    }
+    m = v.match(/^#([0-9a-f]{3,8})$/i);
+    if (!m) return null;
+    let hex = m[1];
+    if (hex.length === 3 || hex.length === 4) hex = [...hex].map((c) => c + c).join('');
+    if (hex.length !== 6 && hex.length !== 8) return null;
+    return {
+      r: parseInt(hex.slice(0, 2), 16),
+      g: parseInt(hex.slice(2, 4), 16),
+      b: parseInt(hex.slice(4, 6), 16),
+      alpha: hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1,
+    };
+  }
+  const colorLuminance = (c) => (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+
   function detectDark() {
-    // 酒馆没有明暗类名，改为计算背景色亮度
     try {
       const body = doc.body;
       if (body && (body.classList.contains('dark') || doc.documentElement.classList.contains('dark'))) return true;
+      if (body && (body.classList.contains('light') || doc.documentElement.classList.contains('light'))) return false;
+      // 优先读酒馆主题 CSS 变量：正文色偏亮通常意味着深色背景，模糊底色可直接判明暗
+      for (const node of [doc.documentElement, body]) {
+        if (!node || typeof host.getComputedStyle !== 'function') continue;
+        const cs = host.getComputedStyle(node);
+        if (!cs || typeof cs.getPropertyValue !== 'function') continue;
+        const scheme = String(cs.getPropertyValue('color-scheme') || '').trim();
+        if (scheme === 'dark') return true;
+        if (scheme === 'light') return false;
+        const tint = parseCssColor(cs.getPropertyValue('--SmartThemeBlurTintColor'));
+        if (tint && tint.alpha > 0.35) return colorLuminance(tint) < 0.55;
+        const text = parseCssColor(cs.getPropertyValue('--SmartThemeBodyColor'));
+        if (text && text.alpha > 0.35) return colorLuminance(text) > 0.55;
+      }
       let node = body;
       for (let i = 0; i < 4 && node; i++) {
         const bg = host.getComputedStyle(node).backgroundColor;
-        const m = bg && bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\)/);
-        if (m && (m[4] === undefined || parseFloat(m[4]) > 0.5)) {
-          const lum = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) / 255;
-          return lum < 0.55;
-        }
+        const c = parseCssColor(bg);
+        if (c && c.alpha > 0.5) return colorLuminance(c) < 0.55;
         node = node.parentElement || doc.documentElement;
       }
     } catch (e) { /* ignore */ }
@@ -1879,29 +3187,101 @@
     node.classList.toggle('rpt-light', isLight());
   }
 
+  function applyThemeAll() {
+    applyTheme(doc.getElementById(PANEL_ID));
+    const mask = doc.getElementById(MODAL_ID);
+    if (mask) applyTheme(mask.querySelector('.rpt-modal'));
+    for (const entry of state.modalStack) {
+      if (entry.el) applyTheme(entry.el.querySelector('.rpt-modal'));
+    }
+    applyTheme(doc.getElementById(BALL_ID));
+    applyTheme(doc.getElementById(ENTRY_ID));
+  }
+
+  let themeObserver = null;
+  let themeTimer = null;
+  function startThemeObserver() {
+    if (themeObserver) return;
+    const MO = host.MutationObserver
+      || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+    if (!MO) return;
+    try {
+      themeObserver = new MO(() => {
+        clearLater(themeTimer);
+        themeTimer = later(applyThemeAll, 100);
+      });
+      const opts = { attributes: true, attributeFilter: ['class', 'style'] };
+      if (doc.documentElement) themeObserver.observe(doc.documentElement, opts);
+      if (doc.body) themeObserver.observe(doc.body, opts);
+    } catch (e) {
+      if (themeObserver) { try { themeObserver.disconnect(); } catch (e2) { /* ignore */ } }
+      themeObserver = null;
+      logWarn('主题变化监听启动失败', e);
+    }
+  }
+
   /* ==================== 弹窗 ==================== */
   /* __MODAL_SLICE_START__ */
 
   let modalSeq = 0;              // 弹窗令牌自增源
 
+  function focusNode(node) {
+    if (!node || typeof node.focus !== 'function') return false;
+    try { node.focus({ preventScroll: true }); } catch (e) {
+      try { node.focus(); } catch (e2) { return false; }
+    }
+    return true;
+  }
+  function nodeVisible(node) {
+    let n = node;
+    while (n && n.nodeType === 1) {
+      if (n.style && n.style.display === 'none') return false;
+      if (n.classList && (n.classList.contains('rpt-collapsed') || n.classList.contains('rpt-hidden'))) return false;
+      n = n.parentElement || n.parent;
+    }
+    return true;
+  }
+  function focusableNodes(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return [];
+    return [...root.querySelectorAll('button,input,textarea,select,a')]
+      .filter((n) => !n.disabled && !(n.attrs && n.attrs.type === 'hidden')
+        && !(typeof n.getAttribute === 'function' && n.getAttribute('type') === 'hidden')
+        && nodeVisible(n));
+  }
+  function restoreFocus(node) {
+    if (!node || node.isConnected === false || !nodeVisible(node)) return;
+    focusNode(node);
+  }
+
   /**
-   * 弹出弹窗。
-   *
-   * 关于令牌：`closeModal()` 只关「令牌匹配」的那一个弹窗。
-   * 原因是一个真实踩过的时序坑——按钮处理器里 `await b.onClick()` 之后才调
-   * closeModal，而 onClick 里 resolve 的 Promise 续体是更早入队的微任务，
-   * 于是续体可能已经弹出了下一个弹窗、`state.openModalEl` 已经指向新弹窗，
-   * 这时无令牌的 closeModal 会把**新弹窗**关掉。串联确认（清空数据的三次确认）
-   * 正是这种模式，表现为"点继续等于取消"。
+   * 弹出弹窗。stack=true 时把当前弹窗原样压栈（设置→子弹窗、导入→确认），
+   * 关闭上层后恢复下层 DOM，表单/勾选/滚动位置都不丢。
+   * 令牌仍唯一：异步回调后关弹窗只关自己那一个，串联确认不会误关新弹窗。
    */
-  function showModal({ title, contentEl, buttons, wide, onClose }) {
-    closeModal();
+  function showModal({ title, contentEl, buttons, wide, onClose, stack, confirmClose, initialFocus }) {
+    const prevFocus = doc.activeElement || null;
+    if (state.openModalEl && stack) {
+      state.openModalEl.style.display = 'none';
+      state.openModalEl.id = '';   // 只有顶层弹窗保留 MODAL_ID，避免重复 id
+      state.modalStack.push({
+        el: state.openModalEl,
+        token: state.openModalToken,
+        onClose: state.openModalOnClose,
+        confirmClose: state.openModalConfirmClose,
+        prevFocus: state.modalPrevFocus,
+      });
+    } else if (state.openModalEl) {
+      while (state.openModalEl) closeModal();
+    }
     const token = ++modalSeq;
-    const box = el('div', { class: 'rpt-modal' }, [
-      el('h3', { text: title }),
+    const titleId = `rpt-modal-title-${token}`;
+    const box = el('div', {
+      class: 'rpt-modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId,
+    }, [
+      el('h3', { id: titleId, text: title }),
       contentEl || null,
     ]);
-    if (wide) box.style.width = 'min(720px, 96vw)';
+    if (wide) { box.style.width = '96vw'; box.style.maxWidth = '720px'; box.style.width = 'min(720px, 96vw)'; }
 
     const actions = el('div', { class: 'rpt-actions' });
     const buttonList = buttons || [];
@@ -1913,21 +3293,16 @@
         type: 'button',
       });
       btn.addEventListener('click', async () => {
-        // 异步回调期间禁用整组按钮：否则双击「保存」会跑两遍回调，
-        // 新建条目时就会生成两条（"徐渭" 和 "徐渭 2"）
         if (btn.disabled) return;
+        if (!b.onClick) { requestCloseModal(token); return; }
         for (const s of btnEls) s.disabled = true;
         let ok = true;
         try {
-          if (b.onClick) {
-            ok = (await b.onClick()) !== false;
-          }
+          ok = (await b.onClick()) !== false;
         } catch (e) {
           logError('弹窗按钮回调出错', e);
           ok = false;
         } finally {
-          // 回调里可能已经把这个弹窗换掉了（如导入流程），
-          // 恢复 detached 按钮的状态无害，所以不做额外判断
           for (const s of btnEls) s.disabled = false;
         }
         if (ok !== false) closeModal(token);
@@ -1935,46 +3310,90 @@
       btnEls.push(btn);
       actions.appendChild(btn);
     }
-    // 按钮为空时不渲染操作行（面板自带操作行的弹窗用这个分支）
     if (buttonList.length) box.appendChild(actions);
 
-    const mask = el('div', { class: 'rpt-modal-mask' }, box);
-    mask.addEventListener('mousedown', (e) => { if (e.target === mask) closeModal(token); });
+    const mask = el('div', { id: MODAL_ID, class: 'rpt-modal-mask' }, box);
+    mask.addEventListener('mousedown', (e) => { if (e.target === mask) requestCloseModal(token); });
     doc.body.appendChild(mask);
     applyTheme(box);
     state.openModalEl = mask;
     state.openModalToken = token;
     state.openModalOnClose = typeof onClose === 'function' ? onClose : null;
+    state.openModalConfirmClose = typeof confirmClose === 'function' ? confirmClose : null;
+    state.modalPrevFocus = prevFocus && !mask.contains(prevFocus) ? prevFocus : null;
+    const target = typeof initialFocus === 'string'
+      ? box.querySelector(initialFocus)
+      : initialFocus;
+    if (!focusNode(target)) {
+      const first = focusableNodes(box)[0];
+      if (first) focusNode(first);
+      else { box.setAttribute('tabindex', '-1'); focusNode(box); }
+    }
     return mask;
   }
 
-  /**
-   * 关闭弹窗。
-   * @param {number} [token] 只关这一个；不传则关当前弹窗（用于"替换"场景）
-   */
   function closeModal(token) {
-    // 容错：closeModal 有时被当作事件处理器直接绑定（`onclick: closeModal`），
-    // 那样第一个参数是 MouseEvent 而不是令牌。不认成令牌，按"关当前弹窗"处理。
     if (typeof token !== 'number') token = undefined;
+    // 串联确认的旧弹窗可能已被新弹窗压栈：按令牌摘掉它，不动当前弹窗
+    if (token !== undefined && token !== state.openModalToken) {
+      const idx = state.modalStack.findIndex((x) => x.token === token);
+      if (idx < 0) return;
+      const [entry] = state.modalStack.splice(idx, 1);
+      if (entry.el) entry.el.remove();
+      if (entry.onClose) { try { entry.onClose(); } catch (e) { /* ignore */ } }
+      return;
+    }
     if (!state.openModalEl) return;
-    if (token !== undefined && token !== state.openModalToken) return;
     const cb = state.openModalOnClose;
+    const prevFocus = state.modalPrevFocus;
     state.openModalEl.remove();
     state.openModalEl = null;
     state.openModalToken = 0;
     state.openModalOnClose = null;
+    state.openModalConfirmClose = null;
+    state.modalPrevFocus = null;
+    const under = state.modalStack.pop();
+    if (under) {
+      under.el.style.display = '';
+      under.el.id = MODAL_ID;
+      state.openModalEl = under.el;
+      state.openModalToken = under.token;
+      state.openModalOnClose = under.onClose;
+      state.openModalConfirmClose = under.confirmClose;
+      state.modalPrevFocus = under.prevFocus;
+      applyTheme(under.el.querySelector('.rpt-modal'));
+    }
     if (cb) {
       try { cb(); } catch (e) { /* ignore */ }
     }
+    // onClose 可能又打开/关闭弹窗；只有当前状态稳定时才恢复焦点
+    if (under && state.openModalEl === under.el) restoreFocus(prevFocus);
+    else if (!state.openModalEl) restoreFocus(prevFocus);
+  }
+
+  /** 用户主动关闭（Esc/点遮罩/取消）：脏表单先确认，内部替换/保存成功走 closeModal 强关 */
+  function requestCloseModal(token) {
+    if (typeof token !== 'number') token = state.openModalToken;
+    if (!state.openModalEl || token !== state.openModalToken) return;
+    let message = '';
+    try {
+      message = state.openModalConfirmClose ? state.openModalConfirmClose() : '';
+    } catch (e) { message = ''; }
+    if (!message) { closeModal(token); return; }
+    void askConfirm('放弃未保存的修改？', String(message), {
+      danger: true, okText: '放弃修改', cancelText: '继续编辑', stack: true,
+    }).then(async (ok) => {
+      // 确认框按钮的 closeModal 在 Promise 续体之后才跑，先让一拍等它恢复下层弹窗
+      await Promise.resolve();
+      if (ok && state.openModalToken === token) closeModal(token);
+    });
   }
 
   const modalOpen = () => !!state.openModalEl;
+  function closeAllModals() {
+    while (state.openModalEl) closeModal();
+  }
 
-  /**
-   * Promise 化的确认框。返回 true 表示用户确认，false 表示取消/关闭。
-   * 用于需要串联多次确认的危险操作。
-   * @param {string|Array} message 正文；传数组时按 el() 的 children 拼接，可夹 el('b') 强调
-   */
   function askConfirm(title, message, opts = {}) {
     return new Promise((resolve) => {
       let settled = false;
@@ -1987,6 +3406,7 @@
         title,
         contentEl: el('div', { style: 'line-height:1.9;' }, message),
         onClose: () => finish(false),
+        stack: !!opts.stack,
         buttons: [
           { text: opts.cancelText || '取消', onClick: () => finish(false) },
           {
@@ -2009,29 +3429,35 @@
 
     let searchTimer = null;
 
-    const panel = el('div', { id: PANEL_ID, class: 'rpt-hidden' });
+    const panel = el('div', {
+      id: PANEL_ID, class: 'rpt-hidden', role: 'dialog',
+      'aria-label': '企鹅提词板', tabindex: '-1',
+    });
 
     const head = el('div', { class: 'rpt-head' }, [
       el('span', { class: 'rpt-brand', text: '🐧 企鹅提词板' }),
-      el('div', { class: 'rpt-tabs' }, [
-        el('button', { class: 'rpt-tab', dataset: { pool: 'card' }, type: 'button' }),
-        el('button', { class: 'rpt-tab', dataset: { pool: 'global' }, type: 'button' }),
+      el('div', { class: 'rpt-tabs', role: 'tablist', 'aria-label': '条目池' }, [
+        el('button', { class: 'rpt-tab', dataset: { pool: 'card' }, type: 'button', role: 'tab', 'aria-selected': 'false' }),
+        el('button', { class: 'rpt-tab', dataset: { pool: 'global' }, type: 'button', role: 'tab', 'aria-selected': 'false' }),
       ]),
       el('div', { class: 'rpt-head-actions' }, [
-        el('button', { class: 'rpt-icon', title: '新建条目', text: '＋', dataset: { act: 'add' }, type: 'button' }),
-        el('button', { class: 'rpt-icon', title: '设置', text: '⚙', dataset: { act: 'settings' }, type: 'button' }),
-        el('button', { class: 'rpt-icon', title: '关闭', text: '✕', dataset: { act: 'close' }, type: 'button' }),
+        el('button', { class: 'rpt-icon', title: '新建条目', 'aria-label': '新建条目', text: '＋', dataset: { act: 'add' }, type: 'button' }),
+        el('button', { class: 'rpt-icon', title: '设置', 'aria-label': '设置', text: '⚙', dataset: { act: 'settings' }, type: 'button' }),
+        el('button', { class: 'rpt-icon', title: '关闭', 'aria-label': '关闭面板', text: '✕', dataset: { act: 'close' }, type: 'button' }),
       ]),
     ]);
 
     const searchRow = el('div', { class: 'rpt-search-row' }, [
-      el('input', { class: 'rpt-search', placeholder: '🔍 搜索标题、描述或分组…', type: 'text' }),
+      el('input', {
+        class: 'rpt-search', placeholder: '🔍 搜索标题、描述或分组…', type: 'text',
+        'aria-label': '搜索条目',
+      }),
     ]);
 
     // 分组筛选 chips（没有分组时整行隐藏，见 renderGroupChips）
     const chipsRow = el('div', { class: 'rpt-chips rpt-collapsed' });
 
-    const list = el('div', { class: 'rpt-list' });
+    const list = el('div', { class: 'rpt-list', role: 'listbox', 'aria-label': '条目列表' });
 
     // 删除撤销条：单条删除后出现约 6 秒（见 showUndoBar）
     const undoBar = el('div', { class: 'rpt-undo rpt-collapsed' }, [
@@ -2052,7 +3478,7 @@
     const logBtn = el('button', { class: 'rpt-btn', text: '日志', dataset: { act: 'toggleLogs' }, type: 'button' });
 
     const foot = el('div', { class: 'rpt-foot' }, [
-      el('span', { class: 'rpt-status', text: '就绪' }),
+      el('span', { class: 'rpt-status', text: '就绪', 'aria-live': 'polite' }),
       logBtn,
       el('button', { class: 'rpt-btn', text: '预设库', dataset: { act: 'library' }, type: 'button' }),
       el('button', { class: 'rpt-btn', text: '批量导入', dataset: { act: 'import' }, type: 'button' }),
@@ -2067,10 +3493,14 @@
     panel.appendChild(foot);
     doc.body.appendChild(panel);
 
-    // 拖动
+    // 拖动（面板被外部移除后重建时，先清上一轮的拖动监听）
+    clearPanelDragListeners();
     makeDraggable(panel, head, (pos) => {
-      settings.panelPosition = pos;
-      saveStore('global');
+      const oldPos = settings.panelPosition;
+      void persistSettingsChange(
+        (st) => { st.panelPosition = pos; },
+        (st) => { if (st.panelPosition === pos) st.panelPosition = oldPos; },
+      );
     });
 
     // 头部按钮
@@ -2082,9 +3512,7 @@
       state.keyword = '';
       state.groupFilter = null;
       state.selectedId = null;
-      clearTimeout(searchTimer);          // 取消挂起的搜索防抖，否则旧关键词会被写回来
-      const s = panel.querySelector('.rpt-search');
-      if (s) s.value = '';
+      if (state.clearSearch) state.clearSearch();
       renderAll();
     });
 
@@ -2093,7 +3521,7 @@
       else if (act === 'import') openImportDialog();
       else if (act === 'library') openLibraryDialog();
       else if (act === 'settings') openSettings();
-      else if (act === 'close') closePanel();
+      else if (act === 'close') closePanel('button');
       else if (act === 'undoDelete') void undoDelete();
       else if (act === 'toggleLogs') toggleLogs();
       else if (act === 'copyLogs') {
@@ -2139,14 +3567,38 @@
       renderList();
     });
 
-    // 搜索（防抖；searchTimer 在页签切换时会被清掉）
-    searchRow.querySelector('.rpt-search').addEventListener('input', (e) => {
+    // 搜索（防抖；Enter/方向键前 flush，页签/切卡时 clear）
+    const searchInput = searchRow.querySelector('.rpt-search');
+    state.flushSearch = () => {
+      if (!searchTimer) return false;
+      clearLater(searchTimer);
+      searchTimer = null;
+      state.keyword = searchInput.value;
+      renderList();
+      return true;
+    };
+    state.clearSearch = () => {
+      clearLater(searchTimer);
+      searchTimer = null;
+      searchInput.value = '';
+      state.keyword = '';
+    };
+    searchInput.addEventListener('input', (e) => {
       const v = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { state.keyword = v; renderList(); }, 120);
+      clearLater(searchTimer);
+      searchTimer = later(() => {
+        searchTimer = null;
+        state.keyword = v;
+        renderList();
+      }, 120);
     });
 
     // 列表点击（事件委托）
+    list.addEventListener('scroll', () => {
+      try {
+        if (list.scrollTop + list.clientHeight >= list.scrollHeight - 200) appendListChunk();
+      } catch (e) { /* 假 DOM/异常尺寸不影响 */ }
+    });
     list.addEventListener('click', (e) => {
       const item = e.target.closest('.rpt-item');
       if (!item) return;
@@ -2167,13 +3619,11 @@
     list.addEventListener('mouseover', (e) => {
       const item = e.target.closest && e.target.closest('.rpt-item');
       if (!item || item.dataset.id === state.selectedId) return;
-      state.selectedId = item.dataset.id;
-      list.querySelectorAll('.rpt-item').forEach((n) => {
-        n.classList.toggle('rpt-selected', n.dataset.id === state.selectedId);
-      });
+      setSelectedItem(item.dataset.id);
     });
 
     applyTheme(panel);
+    renderLogButton();
     return panel;
   }
 
@@ -2188,22 +3638,31 @@
     cardBtn.textContent = `本卡 ${cardCount}`;
     globalBtn.textContent = `通用 ${globalCount}`;
     cardBtn.disabled = !cardStore;
-    cardBtn.title = cardStore ? '当前角色卡的条目（随角色卡导出）' : '没有打开角色卡';
+    cardBtn.title = cardStore ? '当前角色卡的条目（随角色卡导出）'
+      : (dataReadFailed.card ? '本卡池读取失败（不是没有打开角色卡），已禁止写入' : '没有打开角色卡');
     globalBtn.title = '跨角色卡通用的条目（随用户存档）';
 
     cardBtn.classList.toggle('rpt-active', state.pool === 'card');
     globalBtn.classList.toggle('rpt-active', state.pool === 'global');
+    cardBtn.setAttribute('aria-selected', state.pool === 'card' ? 'true' : 'false');
+    globalBtn.setAttribute('aria-selected', state.pool === 'global' ? 'true' : 'false');
 
-    // 没有角色卡时给一行常驻提示（页签置灰容易被忽略）
+    // 常驻提示：读失败与没打开角色卡要分清，不能假报「没有打开角色卡」
+    const notices = [];
+    if (dataReadFailed.global) notices.push('通用池读取失败，已禁止写入与备份以防覆盖数据，请刷新页面后再试');
+    if (dataReadFailed.card) notices.push('本卡池读取失败（不是没有打开角色卡），已禁止写入以防覆盖数据，请刷新页面后再试');
+    else if (!cardStore) notices.push('没有打开角色卡，只能看到「通用」条目');
     let notice = panel.querySelector('.rpt-notice');
-    if (!cardStore) {
+    if (notices.length) {
       if (!notice) {
-        notice = el('div', { class: 'rpt-notice', text: '没有打开角色卡，只能看到「通用」条目' });
+        notice = el('div', { class: 'rpt-notice' });
         panel.insertBefore(notice, panel.querySelector('.rpt-search-row'));
       }
+      notice.textContent = notices.join('；');
     } else if (notice) {
       notice.remove();
     }
+    renderLogButton();
   }
 
   /** 分组筛选 chips：池里有分组（或正筛着分组）时才显示整行 */
@@ -2214,40 +3673,147 @@
     if (!row) return;
     const entries = currentEntries();
     const groups = entryGroups(entries);
-    // 当前筛选的分组已被删光时自动回到「全部」，免得对着空列表发呆
-    if (state.groupFilter && !groups.includes(state.groupFilter)) state.groupFilter = null;
+    const counts = new Map();
+    for (const e of entries) {
+      const g = typeof e.group === 'string' ? e.group.trim() : '';
+      counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    // 当前筛选已被删光（包括「未分组」被清零）时回到「全部」
+    if (state.groupFilter != null && !counts.get(state.groupFilter)) state.groupFilter = null;
+    const wasCollapsed = row.classList.contains('rpt-collapsed');
     if (!groups.length && state.groupFilter == null) {
       row.classList.add('rpt-collapsed');
       row.textContent = '';
+      if (!wasCollapsed) clampPanelToViewport();
       return;
     }
+    const active = doc.activeElement;
+    const focusGroup = active && row.contains(active) && active.classList.contains('rpt-chip')
+      ? (active.dataset.group === undefined ? null : active.dataset.group)
+      : undefined;
     row.classList.remove('rpt-collapsed');
     row.textContent = '';
-    const countOf = (g) => entries.filter((e) => (typeof e.group === 'string' ? e.group.trim() : '') === g).length;
     const mkChip = (label, value) => {
       const chip = el('button', {
         class: `rpt-chip${state.groupFilter === value ? ' rpt-active' : ''}`,
         text: label,
         type: 'button',
+        'aria-pressed': state.groupFilter === value ? 'true' : 'false',
       });
       if (value != null) chip.dataset.group = value;
       return chip;
     };
-    row.appendChild(mkChip(`全部 ${entries.length}`, null));
-    for (const g of groups) row.appendChild(mkChip(`${g} ${countOf(g)}`, g));
-    if (countOf('')) row.appendChild(mkChip(`未分组 ${countOf('')}`, ''));
+    const frag = doc.createDocumentFragment();
+    frag.appendChild(mkChip(`全部 ${entries.length}`, null));
+    for (const g of groups) frag.appendChild(mkChip(`${g} ${counts.get(g) || 0}`, g));
+    if (counts.get('')) frag.appendChild(mkChip(`未分组 ${counts.get('')}`, ''));
+    row.appendChild(frag);
+    if (focusGroup !== undefined) {
+      const next = [...row.querySelectorAll('.rpt-chip')]
+        .find((c) => (c.dataset.group === undefined ? null : c.dataset.group) === focusGroup);
+      if (next) focusNode(next);
+    }
+    if (wasCollapsed) clampPanelToViewport();
   }
 
+  // 增量渲染状态：首渲上限 + 分片追加，取消令牌防旧分片写新列表
+  const LIST_RENDER_CHUNK = 300;
+  const listRender = { entries: [], rendered: 0, token: 0, rowById: new Map() };
+  function buildEntryRow(entry) {
+    const item = el('div', {
+      class: `rpt-item${entry.pinned ? ' rpt-pinned' : ''}${entry.id === state.selectedId ? ' rpt-selected' : ''}`,
+      dataset: { id: entry.id },
+      role: 'option',
+      'aria-selected': entry.id === state.selectedId ? 'true' : 'false',
+      'aria-label': entry.title || '（无标题）',
+    }, [
+      el('div', { class: 'rpt-item-main' }, [
+        el('div', { class: 'rpt-item-title' }, [
+          entry.title || '（无标题）',
+          entry.group ? el('span', { class: 'rpt-group-tag', text: entry.group }) : null,
+        ]),
+        entry.desc ? el('div', { class: 'rpt-item-desc', title: entry.desc, text: entry.desc }) : null,
+      ]),
+      el('div', { class: 'rpt-item-actions' }, [
+        el('button', {
+          class: 'rpt-icon rpt-pin',
+          title: entry.pinned ? '取消置顶' : '置顶',
+          'aria-label': `${entry.pinned ? '取消置顶' : '置顶'}：${entry.title || '（无标题）'}`,
+          'aria-pressed': entry.pinned ? 'true' : 'false',
+          text: '📌',
+          dataset: { act: 'pin' },
+          type: 'button',
+        }),
+        el('button', {
+          class: 'rpt-icon', title: '编辑', 'aria-label': `编辑：${entry.title || '（无标题）'}`,
+          text: '✎', dataset: { act: 'edit' }, type: 'button',
+        }),
+        el('button', {
+          class: 'rpt-icon rpt-del', title: '删除', 'aria-label': `删除：${entry.title || '（无标题）'}`,
+          text: '×', dataset: { act: 'del' }, type: 'button',
+        }),
+      ]),
+    ]);
+    listRender.rowById.set(entry.id, item);
+    return item;
+  }
+  function appendListChunk(upTo) {
+    const panel = doc.getElementById(PANEL_ID);
+    if (!panel) return;
+    const list = panel.querySelector('.rpt-list');
+    if (!list) return;
+    const target = Math.min(
+      listRender.entries.length,
+      upTo == null ? listRender.rendered + LIST_RENDER_CHUNK : upTo,
+    );
+    if (target <= listRender.rendered) return;
+    const frag = doc.createDocumentFragment();
+    for (let i = listRender.rendered; i < target; i++) {
+      frag.appendChild(buildEntryRow(listRender.entries[i]));
+    }
+    list.appendChild(frag);
+    listRender.rendered = target;
+  }
+  function scheduleListChunks(token) {
+    if (listRender.rendered >= listRender.entries.length) return;
+    const step = () => {
+      if (token !== listRender.token || !isActiveInstance()) return;
+      appendListChunk();
+      scheduleListChunks(token);
+    };
+    try {
+      if (typeof host.requestIdleCallback === 'function') {
+        host.requestIdleCallback(step, { timeout: 500 });
+        return;
+      }
+    } catch (e) { /* 落到定时器 */ }
+    later(step, 50);
+  }
   function renderList() {
     const panel = doc.getElementById(PANEL_ID);
     if (!panel) return;
     renderGroupChips();
     const list = panel.querySelector('.rpt-list');
+    const active = doc.activeElement;
+    let focusAct = null;
+    let focusId = null;
+    if (active && list.contains(active) && active.dataset && active.dataset.act) {
+      const item = active.closest && active.closest('.rpt-item');
+      if (item) { focusAct = active.dataset.act; focusId = item.dataset.id; }
+    }
     list.textContent = '';
     state.visibleIds = [];
+    listRender.entries = [];
+    listRender.rendered = 0;
+    listRender.rowById = new Map();
+    listRender.token++;
 
     if (!currentStore()) {
-      list.appendChild(el('div', { class: 'rpt-empty' }, [
+      list.appendChild(el('div', { class: 'rpt-empty' }, dataReadFailed.card ? [
+        '本卡池读取失败（不是没有打开角色卡），已禁止写入以防覆盖数据。',
+        el('br'),
+        '请刷新页面后再试，或先切到「通用」页签。',
+      ] : [
         '当前没有打开角色卡，看不到「本卡」条目。',
         el('br'),
         '可以切到「通用」页签，或先打开一张角色卡。',
@@ -2284,31 +3850,43 @@
       return;
     }
 
-    for (const entry of entries) {
-      const item = el('div', {
-        class: `rpt-item${entry.pinned ? ' rpt-pinned' : ''}${entry.id === state.selectedId ? ' rpt-selected' : ''}`,
-        dataset: { id: entry.id },
-      }, [
-        el('div', { class: 'rpt-item-main' }, [
-          el('div', { class: 'rpt-item-title' }, [
-            entry.title || '（无标题）',
-            entry.group ? el('span', { class: 'rpt-group-tag', text: entry.group }) : null,
-          ]),
-          entry.desc ? el('div', { class: 'rpt-item-desc', title: entry.desc, text: entry.desc }) : null,
-        ]),
-        el('div', { class: 'rpt-item-actions' }, [
-          el('button', {
-            class: 'rpt-icon rpt-pin',
-            title: entry.pinned ? '取消置顶' : '置顶',
-            text: '📌',
-            dataset: { act: 'pin' },
-            type: 'button',
-          }),
-          el('button', { class: 'rpt-icon', title: '编辑', text: '✎', dataset: { act: 'edit' }, type: 'button' }),
-          el('button', { class: 'rpt-icon rpt-del', title: '删除', text: '×', dataset: { act: 'del' }, type: 'button' }),
-        ]),
-      ]);
-      list.appendChild(item);
+    listRender.entries = entries;
+    const token = listRender.token;
+    appendListChunk(LIST_RENDER_CHUNK);
+    scheduleListChunks(token);
+    if (focusAct && focusId) {
+      const focusIdx = state.visibleIds.indexOf(focusId);
+      if (focusIdx >= listRender.rendered) appendListChunk(focusIdx + 1);
+      const item = listRender.rowById.get(focusId);
+      const btn = item && [...item.querySelectorAll('[data-act]')]
+        .find((n) => n.dataset.act === focusAct);
+      if (btn) focusNode(btn);
+    }
+  }
+
+  /** 只更新旧/新选中两行，避免大量条目时全表 toggle */
+  function setSelectedItem(id, scroll) {
+    const panel = doc.getElementById(PANEL_ID);
+    if (!panel) { state.selectedId = id; return; }
+    const list = panel.querySelector('.rpt-list');
+    const prev = listRender.rowById.get(state.selectedId)
+      || (list && list.querySelector('.rpt-item.rpt-selected'));
+    state.selectedId = id;
+    if (prev && prev.dataset.id !== id) {
+      prev.classList.remove('rpt-selected');
+      prev.setAttribute('aria-selected', 'false');
+    }
+    // 键盘选中超出已渲范围：先补渲到该行
+    const idx = state.visibleIds.indexOf(id);
+    if (idx >= listRender.rendered) appendListChunk(idx + 1);
+    const next = listRender.rowById.get(id)
+      || (list && [...list.querySelectorAll('.rpt-item')].find((n) => n.dataset.id === id));
+    if (next) {
+      next.classList.add('rpt-selected');
+      next.setAttribute('aria-selected', 'true');
+      if (scroll && typeof next.scrollIntoView === 'function') {
+        next.scrollIntoView({ block: 'nearest' });
+      }
     }
   }
 
@@ -2318,11 +3896,12 @@
     if (!store) return;
     const entry = store.entries.find((x) => x.id === id);
     if (!entry) return;
-    const next = !entry.pinned;
+    let next = !entry.pinned;
     const res = await mutateStore(state.pool, (live) => {
       const target = live.entries.find((x) => x.id === id);
       if (!target) throw new Error('条目已不存在，可能已被删除');
-      target.pinned = next;
+      target.pinned = !target.pinned;   // 以事务内实时值为准，连点不互相覆盖
+      next = target.pinned;
     });
     if (res.ok) {
       renderList();
@@ -2336,11 +3915,14 @@
   let undoState = null;   // { pool, entry, index, timer }
 
   function clearUndoBar() {
-    if (undoState && undoState.timer) clearTimeout(undoState.timer);
+    if (undoState && undoState.timer) clearLater(undoState.timer);
     undoState = null;
     const panel = doc.getElementById(PANEL_ID);
     const bar = panel && panel.querySelector('.rpt-undo');
-    if (bar) bar.classList.add('rpt-collapsed');
+    if (bar && !bar.classList.contains('rpt-collapsed')) {
+      bar.classList.add('rpt-collapsed');
+      clampPanelToViewport();
+    }
   }
 
   function showUndoBar(pool, entry, index) {
@@ -2351,11 +3933,12 @@
     const text = bar.querySelector('.rpt-undo-text');
     if (text) text.textContent = `已删除「${entry.title || '（无标题）'}」`;
     bar.classList.remove('rpt-collapsed');
+    clampPanelToViewport();
     undoState = {
       pool,
       entry: JSON.parse(JSON.stringify(entry)),
       index,
-      timer: setTimeout(clearUndoBar, 6000),
+      timer: later(clearUndoBar, 6000),
     };
   }
 
@@ -2365,14 +3948,20 @@
     clearUndoBar();
     undoGuard = true;
     try {
+      let restored = false;
       const res = await mutateStore(pool, (live) => {
         if (live.entries.some((x) => x.id === entry.id)) return;
         const at = clamp(index, 0, live.entries.length);
         live.entries.splice(at, 0, normalizeEntry(entry));
+        restored = true;
       });
-      if (res.ok) {
+      if (res.ok && restored) {
         renderAll();
         setStatus(`已恢复：${entry.title || '（无标题）'}`);
+      } else if (res.ok) {
+        renderAll();
+        setStatus(`条目已存在，未重复恢复：${entry.title || '（无标题）'}`);
+        toast('条目已存在，未重复恢复', 'warning');
       }
     } finally {
       undoGuard = false;
@@ -2410,15 +3999,20 @@
         el('span', { class: 'rpt-log-msg', text: entry.msg }),
       ]));
     }
+    const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
     body.textContent = '';
     if (!shown.length) {
       body.appendChild(el('div', { class: 'rpt-log rpt-log-empty', text: '（还没有日志）' }));
     } else {
       body.appendChild(frag);
-      body.scrollTop = body.scrollHeight;   // 滚到底部看最新
+      if (nearBottom) body.scrollTop = body.scrollHeight;
     }
+    renderLogButton();
+  }
 
-    // 有未查看的错误时，把「日志」按钮标红
+  function renderLogButton() {
+    const panel = doc.getElementById(PANEL_ID);
+    if (!panel) return;
     const btn = panel.querySelector('[data-act="toggleLogs"]');
     if (btn) {
       const hasErr = logErrorCount > 0;
@@ -2434,7 +4028,7 @@
       `导出时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
       `环境：SillyTavern ${safeVersion('getTavernVersion')} / 酒馆助手 ${safeVersion('getTavernHelperVersion')}`,
       `条目：本卡 ${cardStore ? cardStore.entries.length : '不可用'} 条，通用 ${globalStore ? globalStore.entries.length : '?'} 条`,
-      `设置：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，排序=${settings.sortMode}，快捷键=${settings.hotkey}，自动备份=${settings.autoBackup}，AI提取=${settings.aiNpcExtract}`,
+      `设置：${settingsSummary()}`,
       `日志 ${logs.length} 条：`,
       '',
     ].join('\n');
@@ -2460,11 +4054,17 @@
       logErrorCount = 0;         // 展开就算看过了
       renderLogs();
     }
-    // 展开后重新夹一下面板位置，避免超出视口
-    const p = doc.getElementById(PANEL_ID);
-    if (p && !collapsed) {
-      p.style.top = clamp(parseFloat(p.style.top) || 8, 8, Math.max(8, host.innerHeight - p.offsetHeight - 8)) + 'px';
-    }
+    clampPanelToViewport();
+  }
+
+  function clampPanelToViewport() {
+    const panel = doc.getElementById(PANEL_ID);
+    if (!panel || panel.classList.contains('rpt-hidden')) return;
+    if (!panel.style.left && !panel.style.top) return;
+    panel.style.left = clamp(parseFloat(panel.style.left) || 8, 8,
+      Math.max(8, viewportW() - (panel.offsetWidth || 420) - 8)) + 'px';
+    panel.style.top = clamp(parseFloat(panel.style.top) || 8, 8,
+      Math.max(8, viewportH() - (panel.offsetHeight || 480) - 8)) + 'px';
   }
 
   function applyPanelPosition() {
@@ -2475,50 +4075,82 @@
 
     const saved = settings.panelPosition;
     if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
-      panel.style.left = clamp(saved.x, 8, Math.max(8, host.innerWidth - w - 8)) + 'px';
-      panel.style.top = clamp(saved.y, 8, Math.max(8, host.innerHeight - h - 8)) + 'px';
+      panel.style.left = clamp(saved.x, 8, Math.max(8, viewportW() - w - 8)) + 'px';
+      panel.style.top = clamp(saved.y, 8, Math.max(8, viewportH() - h - 8)) + 'px';
       return;
     }
 
-    let left = clamp(Math.round((host.innerWidth - w) / 2), 8, Math.max(8, host.innerWidth - w - 8));
-    let top = clamp(Math.round((host.innerHeight - h) / 2), 8, Math.max(8, host.innerHeight - h - 8));
+    let left = clamp(Math.round((viewportW() - w) / 2), 8, Math.max(8, viewportW() - w - 8));
+    let top = clamp(Math.round((viewportH() - h) / 2), 8, Math.max(8, viewportH() - h - 8));
 
     const ta = findSendTextarea();
     if (ta) {
       try {
         const r = ta.getBoundingClientRect();
-        left = clamp(Math.round(r.left + r.width / 2 - w / 2), 8, Math.max(8, host.innerWidth - w - 8));
+        left = clamp(Math.round(r.left + r.width / 2 - w / 2), 8, Math.max(8, viewportW() - w - 8));
         const above = Math.round(r.top - h - 10);
-        top = above >= 8 ? above : clamp(Math.round(r.bottom + 10), 8, Math.max(8, host.innerHeight - h - 8));
+        top = above >= 8 ? above : clamp(Math.round(r.bottom + 10), 8, Math.max(8, viewportH() - h - 8));
       } catch (e) { /* ignore */ }
     }
     panel.style.left = left + 'px';
     panel.style.top = top + 'px';
   }
 
+  function instanceToken() {
+    const v = host[INSTANCE_KEY];
+    if (typeof v === 'string') return v;
+    return v && typeof v === 'object' ? v.token : null;
+  }
+  const isActiveInstance = () => !disposed && instanceToken() === TOKEN;
+
   function openPanel(force) {
-    if (host[INSTANCE_KEY] !== TOKEN) {
+    if (!isActiveInstance()) {
       toast('检测到另一个企鹅提词板实例在运行，请到脚本库只保留一个', 'error');
       return;
     }
-    // 同一次点击里刚被"点击外部"关掉时不立刻重开，让入口表现为开关切换。
-    // 快捷键没有 mousedown 这一环，force 时绕过，免得快速连按没反应。
-    if (!force && Date.now() - state.lastClosedAt < 400) return;
+    if (mutatePendingCount === 0 && savePendingCount === 0) {
+      const keepPool = state.pool;
+      const keepPinned = state.poolPinned;
+      const keepKeyword = state.keyword;
+      loadAll();
+      state.poolPinned = keepPinned;
+      state.keyword = keepKeyword;
+      state.pool = keepPool === 'card' && !cardStore ? 'global' : keepPool;
+    }
+    // 400ms 防重开只针对「点击外部关闭后同一次点击又触发入口」；
+    // 主动关闭/快捷键/悬浮球重开不受影响
+    if (!force && state.lastClosedSource === 'outside'
+      && Date.now() - state.lastClosedAt < 400) return;
 
+    const wasOpen = panelOpen();
+    if (!wasOpen) {
+      const active = doc.activeElement;
+      const panel0 = doc.getElementById(PANEL_ID);
+      state.panelPrevFocus = active && !(panel0 && panel0.contains(active)) ? active : null;
+    }
     buildPanel();
     const panel = doc.getElementById(PANEL_ID);
     panel.style.visibility = 'hidden';
     panel.classList.remove('rpt-hidden');
     applyTheme(panel);
+    renderAll();                 // 先渲染再定位，高度以真实内容为准
     applyPanelPosition();
-    renderAll();
     panel.style.visibility = '';
+    const search = panel.querySelector('.rpt-search');
+    if (search && search.value !== state.keyword) search.value = state.keyword;
+    focusNode(search || panel);
   }
 
-  function closePanel() {
+  function closePanel(source) {
     const panel = doc.getElementById(PANEL_ID);
+    const active = doc.activeElement;
+    const focusInside = !!(panel && active && panel.contains(active));
     if (panel) panel.classList.add('rpt-hidden');
     state.lastClosedAt = Date.now();
+    state.lastClosedSource = source || '';
+    const prevFocus = state.panelPrevFocus;
+    state.panelPrevFocus = null;
+    if (focusInside) restoreFocus(prevFocus);
   }
 
   const panelOpen = () => {
@@ -2527,14 +4159,26 @@
   };
 
   function togglePanel(force) {
-    // 注意：togglePanel 也被直接当事件处理器绑定，参数可能是 Event，只认 true
-    if (panelOpen()) closePanel();
+    if (!isActiveInstance()) return;
+    if (panelOpen()) closePanel('toggle');
     else openPanel(force === true);
   }
 
   /* ==================== 拖动 ==================== */
 
+  // 面板拖动监听登记：面板被外部移除重建时先清旧的，dispose 时一并摘（含 swallow-click）
+  let panelDragListeners = [];
+  function clearPanelDragListeners() {
+    for (const [target, type, fn, opts] of panelDragListeners) {
+      try { target.removeEventListener(type, fn, opts); } catch (e) { /* ignore */ }
+    }
+    panelDragListeners = [];
+  }
   function makeDraggable(target, handle, onEnd) {
+    const onDrag = (t, type, fn, opts) => {
+      t.addEventListener(type, fn, opts);
+      panelDragListeners.push([t, type, fn, opts]);
+    };
     let dragging = false;
     let moved = false;
     let sx = 0; let sy = 0; let ox = 0; let oy = 0;
@@ -2553,8 +4197,8 @@
       moved = true;
       const w = target.offsetWidth;
       const h = target.offsetHeight;
-      target.style.left = clamp(ox + dx, 8, Math.max(8, host.innerWidth - w - 8)) + 'px';
-      target.style.top = clamp(oy + dy, 8, Math.max(8, host.innerHeight - h - 8)) + 'px';
+      target.style.left = clamp(ox + dx, 8, Math.max(8, viewportW() - w - 8)) + 'px';
+      target.style.top = clamp(oy + dy, 8, Math.max(8, viewportH() - h - 8)) + 'px';
     };
     const end = () => {
       if (!dragging) return;
@@ -2569,8 +4213,8 @@
       // 拖动结束后紧跟的 click 要拦掉，否则会误触发点击
       if (moved) {
         const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
-        doc.addEventListener('click', swallow, { capture: true, once: true });
-        setTimeout(() => doc.removeEventListener('click', swallow, { capture: true }), 0);
+        onDrag(doc, 'click', swallow, { capture: true, once: true });
+        later(() => doc.removeEventListener('click', swallow, { capture: true }), 0);
       }
     };
 
@@ -2580,19 +4224,21 @@
       e.preventDefault();
       begin(e.clientX, e.clientY);
     });
-    onPage(doc, 'mousemove', (e) => move(e.clientX, e.clientY));
-    onPage(doc, 'mouseup', end);
+    onDrag(doc, 'mousemove', (e) => move(e.clientX, e.clientY));
+    onDrag(doc, 'mouseup', end);
+    onDrag(doc, 'touchcancel', end);
+    onDrag(host, 'blur', end);
 
     handle.addEventListener('touchstart', (e) => {
       if (e.target.closest && e.target.closest('button,input,textarea,select')) return;
       const t = e.touches[0];
       if (t) begin(t.clientX, t.clientY);
     }, { passive: true });
-    onPage(doc, 'touchmove', (e) => {
+    onDrag(doc, 'touchmove', (e) => {
       const t = e.touches[0];
       if (t) move(t.clientX, t.clientY);
     }, { passive: true });
-    onPage(doc, 'touchend', end);
+    onDrag(doc, 'touchend', end);
   }
 
   /* ==================== 悬浮球 ==================== */
@@ -2619,15 +4265,19 @@
     const size = 46;
     const pos = settings.ballPosition && Number.isFinite(settings.ballPosition.x)
       ? settings.ballPosition
-      : { x: host.innerWidth - size - 18, y: Math.round(host.innerHeight * 0.72) };
+      : { x: viewportW() - size - 18, y: Math.round(viewportH() * 0.72) };
 
     const ball = el('div', {
       id: BALL_ID,
       title: '企鹅提词板（点击打开，右键隐藏）',
+      'aria-label': '打开企鹅提词板',
+      role: 'button',
+      tabindex: '0',
       text: '🐧',
     });
-    ball.style.left = clamp(pos.x, 8, Math.max(8, host.innerWidth - size - 8)) + 'px';
-    ball.style.top = clamp(pos.y, 8, Math.max(8, host.innerHeight - size - 8)) + 'px';
+    applyTheme(ball);
+    ball.style.left = clamp(pos.x, 8, Math.max(8, viewportW() - size - 8)) + 'px';
+    ball.style.top = clamp(pos.y, 8, Math.max(8, viewportH() - size - 8)) + 'px';
 
     let sx = 0; let sy = 0; let ox = 0; let oy = 0;
     let dragging = false;
@@ -2639,20 +4289,24 @@
       const dy = y - sy;
       if (!moved && Math.hypot(dx, dy) < 4) return;
       moved = true;
-      ball.style.left = clamp(ox + dx, 8, Math.max(8, host.innerWidth - size - 8)) + 'px';
-      ball.style.top = clamp(oy + dy, 8, Math.max(8, host.innerHeight - size - 8)) + 'px';
+      ball.style.left = clamp(ox + dx, 8, Math.max(8, viewportW() - size - 8)) + 'px';
+      ball.style.top = clamp(oy + dy, 8, Math.max(8, viewportH() - size - 8)) + 'px';
     };
     const end = () => {
       if (!dragging) return;
       dragging = false;
       ball.classList.remove('rpt-dragging');
       if (moved) {
-        settings.ballPosition = {
+        const oldPos = settings.ballPosition;
+        const newPos = {
           x: parseFloat(ball.style.left) || 0,
           y: parseFloat(ball.style.top) || 0,
         };
-        saveStore('global');
-        setTimeout(() => { moved = false; }, 120);
+        void persistSettingsChange(
+          (st) => { st.ballPosition = newPos; },
+          (st) => { if (st.ballPosition === newPos) st.ballPosition = oldPos; },
+        );
+        later(() => { moved = false; }, 120);
       }
     };
     const begin = (x, y) => {
@@ -2669,6 +4323,8 @@
     });
     onBall(doc, 'mousemove', (e) => move(e.clientX, e.clientY));
     onBall(doc, 'mouseup', end);
+    onBall(doc, 'touchcancel', end);
+    onBall(host, 'blur', end);
 
     ball.addEventListener('touchstart', (e) => {
       const t = e.touches[0];
@@ -2685,6 +4341,12 @@
       e.stopPropagation();
       togglePanel();
     });
+    ball.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel();
+    });
 
     ball.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -2692,12 +4354,14 @@
       let yes = true;
       try {
         yes = typeof host.confirm === 'function' ? host.confirm('隐藏悬浮球？可在设置里重新开启。') : true;
-      } catch (err) { yes = true; }
+      } catch (err) { yes = false; }
       if (!yes) return;
-      settings.showFloatingBall = false;
-      saveStore('global');
       clearBallListeners();
       ball.remove();
+      void persistSettingsChange(
+        (st) => { st.showFloatingBall = false; },
+        (st) => { st.showFloatingBall = true; },
+      ).then((ok) => { if (!ok) buildBall(); });
       toast('悬浮球已隐藏，可在设置里重新开启');
     });
 
@@ -2711,24 +4375,30 @@
     if (!store) { toast('当前没有可用条目池', 'warning'); return; }
 
     const editing = id ? store.entries.find((x) => x.id === id) : null;
-    state.editingId = editing ? editing.id : null;
 
     const titleInput = el('input', {
+      id: 'rpt-editor-title',
       class: 'rpt-input', type: 'text', placeholder: '例如：徐渭',
       value: editing ? editing.title : '',
+      maxlength: String(LIMITS.entryTitle),
     });
     const descInput = el('input', {
+      id: 'rpt-editor-desc',
       class: 'rpt-input', type: 'text', placeholder: '例如：{{user}}，冷漠剑客（只给自己看，不会注入）',
       value: editing ? editing.desc : '',
+      maxlength: String(LIMITS.entryDesc),
     });
     const contentArea = el('textarea', {
+      id: 'rpt-editor-content',
       class: 'rpt-textarea',
       placeholder: '例如：徐渭：“|”',
+      maxlength: String(LIMITS.entryContent),
     });
     contentArea.value = editing ? editing.content : '';
 
     // 分组：自由填，datalist 给已有分组做建议；新建时默认跟当前筛选的分组走
     const groupInput = el('input', {
+      id: 'rpt-editor-group',
       class: 'rpt-input', type: 'text', placeholder: '例如：NPC、常用格式（留空 = 未分组）',
       value: editing ? (editing.group || '') : (state.groupFilter || ''),
       maxlength: '30',
@@ -2762,20 +4432,20 @@
 
     const body = el('div', {}, [
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '标题' }),
+        el('label', { class: 'rpt-label', for: 'rpt-editor-title', text: '标题' }),
         titleInput,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '描述（只给自己看，不会注入）' }),
+        el('label', { class: 'rpt-label', for: 'rpt-editor-desc', text: '描述（只给自己看，不会注入）' }),
         descInput,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '分组（可留空）' }),
+        el('label', { class: 'rpt-label', for: 'rpt-editor-group', text: '分组（可留空）' }),
         groupInput,
         groupList,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '注入内容' }),
+        el('label', { class: 'rpt-label', for: 'rpt-editor-content', text: '注入内容' }),
         contentArea,
         el('div', { class: 'rpt-hint' }, [
           '用 ',
@@ -2797,8 +4467,13 @@
     ]);
 
     const save = async () => {
-      const title = titleInput.value.trim();
-      if (!title) { toast('标题不能为空', 'warning'); return false; }
+      const title = stripInvisible(titleInput.value).trim();
+      if (!title) { toast('标题不能为空（纯零宽/不可见字符不算标题）', 'warning'); return false; }
+      if (title.length > LIMITS.entryTitle || descInput.value.length > LIMITS.entryDesc
+        || contentArea.value.length > LIMITS.entryContent) {
+        toast(`条目太长：标题最多 ${LIMITS.entryTitle} 字、描述 ${LIMITS.entryDesc} 字、注入内容 ${LIMITS.entryContent} 字`, 'warning');
+        return false;
+      }
       // 注入内容留空时按设计自动填默认模板，而不是拦着不让存
       const content = contentArea.value.trim() ? contentArea.value : defaultContent(title);
 
@@ -2810,9 +4485,9 @@
           const target = live.entries.find((x) => x.id === editingId);
           if (!target) throw new Error('条目已不存在，可能已被删除');
           target.title = title;
-          target.desc = descInput.value;
-          target.content = content;
-          target.group = groupInput.value.trim();
+          target.desc = stripInvisible(descInput.value);
+          target.content = stripInvisible(content, true);
+          target.group = sliceSafe(stripInvisible(groupInput.value).trim(), 30);
           target.updatedAt = Date.now();
         } else {
           const titles = live.entries.map((x) => x.title);
@@ -2835,16 +4510,21 @@
       return res.ok;
     };
 
+    const initialEditor = JSON.stringify([
+      titleInput.value, descInput.value, groupInput.value, contentArea.value,
+    ]);
     showModal({
       title: editing ? '编辑条目' : '新建条目',
       contentEl: body,
+      initialFocus: titleInput,
+      confirmClose: () => (JSON.stringify([
+        titleInput.value, descInput.value, groupInput.value, contentArea.value,
+      ]) !== initialEditor ? '条目内容已经修改但还没有保存，关闭会丢弃这些修改。' : ''),
       buttons: [
         { text: '取消' },
         { text: '保存', primary: true, onClick: save },
       ],
     });
-
-    titleInput.focus();
     titleInput.select();
   }
 
@@ -2892,33 +4572,113 @@
 
   /* ==================== 批量导入 ==================== */
 
+  /**
+   * 收集要扫描的世界书名（角色卡绑定 + 可选聊天/群成员/全局）。
+   * 每路读取带 30 秒超时；失败写进 notes 汇总到界面，不假报已扫描数。
+   */
+  async function collectWorldbookNames(opts, notes) {
+    const o = opts || {};
+    const names = [];
+    const pushBinds = (binds) => {
+      if (binds && binds.primary) names.push(binds.primary);
+      if (binds && Array.isArray(binds.additional)) names.push(...binds.additional);
+    };
+    const fnChar = G('getCharWorldbookNames');
+    if (fnChar) {
+      try {
+        pushBinds(await callWithTimeout(fnChar, ['current'], 30000, 'getCharWorldbookNames'));
+      } catch (e) {
+        logError('读取角色卡世界书绑定失败', e);
+        notes.push('角色卡世界书绑定读取失败');
+      }
+    }
+    if (o.includeChat) {
+      const fnChatWb = G('getChatWorldbookName');
+      if (fnChatWb) {
+        try {
+          const chatWb = await callWithTimeout(fnChatWb, ['current'], 30000, 'getChatWorldbookName');
+          if (chatWb) names.push(chatWb);
+        } catch (e) {
+          logError('读取聊天世界书失败', e);
+          notes.push('聊天世界书读取失败');
+        }
+      }
+    }
+    if (fnChar && Array.isArray(o.groupMembers)) {
+      for (const member of o.groupMembers) {
+        if (o.stale && o.stale()) break;
+        try {
+          pushBinds(await callWithTimeout(fnChar, [member], 30000, 'getCharWorldbookNames'));
+        } catch (e) {
+          logWarn(`读取群成员「${member}」的世界书绑定失败`, e);
+          notes.push(`群成员「${member}」世界书绑定读取失败`);
+        }
+      }
+    }
+    if (o.includeGlobal) {
+      const fnGlobal = G('getGlobalWorldbookNames');
+      if (fnGlobal) {
+        try {
+          const g = await callWithTimeout(fnGlobal, [], 30000, 'getGlobalWorldbookNames');
+          if (Array.isArray(g)) names.push(...g);
+        } catch (e) {
+          logWarn('读取全局世界书列表失败', e);
+          notes.push('全局世界书列表读取失败');
+        }
+      }
+    }
+    return [...new Set(names.filter((n) => typeof n === 'string' && n))];
+  }
+
   function openImportDialog() {
     const store = currentStore();
     if (!store) { toast('当前没有可用条目池', 'warning'); return; }
 
     let mode = 'npc';
+    let dialogSeq = 0;
+    let modalToken = 0;
+    let pasteArea = null;
 
     const body = el('div', {});
-    const tabs = el('div', { class: 'rpt-tabs' }, [
-      el('button', { class: 'rpt-tab rpt-active', text: 'NPC列表', dataset: { mode: 'npc' }, type: 'button' }),
-      el('button', { class: 'rpt-tab', text: '从世界书导入', dataset: { mode: 'worldbook' }, type: 'button' }),
-      el('button', { class: 'rpt-tab', text: '批量粘贴', dataset: { mode: 'paste' }, type: 'button' }),
+    const tabs = el('div', { class: 'rpt-tabs', role: 'tablist', 'aria-label': '批量导入方式' }, [
+      el('button', { class: 'rpt-tab rpt-active', text: 'NPC列表', dataset: { mode: 'npc' }, type: 'button', role: 'tab', 'aria-selected': 'true' }),
+      el('button', { class: 'rpt-tab', text: '从世界书导入', dataset: { mode: 'worldbook' }, type: 'button', role: 'tab', 'aria-selected': 'false' }),
+      el('button', { class: 'rpt-tab', text: '批量粘贴', dataset: { mode: 'paste' }, type: 'button', role: 'tab', 'aria-selected': 'false' }),
     ]);
-    const pane = el('div', {});
+    // 三个 pane 各建一次并保留 DOM：切页签只隐藏，不丢勾选/过滤/粘贴文本，也不重扫
+    const panes = {
+      npc: el('div', { dataset: { pane: 'npc' } }),
+      worldbook: el('div', { dataset: { pane: 'worldbook' } }),
+      paste: el('div', { dataset: { pane: 'paste' } }),
+    };
+    let pane = panes.npc;
     body.appendChild(tabs);
-    body.appendChild(pane);
+    body.appendChild(panes.npc);
+    body.appendChild(panes.worldbook);
+    body.appendChild(panes.paste);
 
     let buildNpcPane = () => {};
     let buildWorldbookPane = () => {};
     let buildPastePane = () => {};
+    const builtPanes = new Set();
 
     const switchMode = (next) => {
       mode = next;
-      tabs.querySelectorAll('.rpt-tab').forEach((b) => b.classList.toggle('rpt-active', b.dataset.mode === mode));
-      pane.textContent = '';
-      if (mode === 'npc') buildNpcPane();
-      else if (mode === 'worldbook') buildWorldbookPane();
-      else buildPastePane();
+      tabs.querySelectorAll('.rpt-tab').forEach((b) => {
+        const on = b.dataset.mode === mode;
+        b.classList.toggle('rpt-active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      for (const [name, node] of Object.entries(panes)) {
+        node.style.display = name === mode ? '' : 'none';
+      }
+      if (!builtPanes.has(mode)) {
+        builtPanes.add(mode);
+        pane = panes[mode];
+        if (mode === 'npc') buildNpcPane();
+        else if (mode === 'worldbook') buildWorldbookPane();
+        else buildPastePane();
+      }
     };
     tabs.addEventListener('click', (e) => {
       const btn = e.target.closest('.rpt-tab');
@@ -2927,6 +4687,7 @@
 
     /* ---- NPC列表 ---- */
     buildNpcPane = () => {
+      const paneSeq = dialogSeq;
       const hint = el('div', { class: 'rpt-hint', text: '正在获取 NPC 列表…' });
       pane.appendChild(hint);
 
@@ -2949,7 +4710,7 @@
       pane.appendChild(toggleRow);
 
       const status = el('div', { class: 'rpt-hint' });
-      const filterInput = el('input', { class: 'rpt-input', type: 'text', placeholder: '🔍 过滤 NPC 名、别名或出处…' });
+      const filterInput = el('input', { class: 'rpt-input', type: 'text', placeholder: '🔍 过滤 NPC 名、别名或出处…', 'aria-label': '过滤 NPC' });
       const listBox = el('div', { class: 'rpt-check-list' });
       const toolbar = el('div', { class: 'rpt-row' }, [
         el('button', { class: 'rpt-btn', text: '全选', type: 'button' }),
@@ -2975,8 +4736,8 @@
 
       const matchesFilter = (c, kw) => {
         if (!kw) return true;
-        const blob = `${c.name} ${(c.aliases || []).join(' ')} ${c.preview || ''} ${sourceTags(c).join(' ')}`.toLowerCase();
-        return blob.includes(kw);
+        const blob = searchKey(`${c.name} ${(c.aliases || []).join(' ')} ${c.preview || ''} ${sourceTags(c).join(' ')}`);
+        return blob.includes(searchKey(kw));
       };
 
       const renderCandidates = () => {
@@ -2991,8 +4752,9 @@
           }));
         }
 
+        const frag = doc.createDocumentFragment();
         for (const c of shown) {
-          const cb = el('input', { type: 'checkbox' });
+          const cb = el('input', { type: 'checkbox', 'aria-label': `选择 NPC：${c.name}` });
           cb.checked = checked.has(c.name);
           cb.addEventListener('change', () => {
             if (cb.checked) checked.add(c.name);
@@ -3010,8 +4772,9 @@
               c.preview ? el('div', { class: 'rpt-check-preview', title: c.preview, text: c.preview }) : null,
             ]),
           ]);
-          listBox.appendChild(item);
+          frag.appendChild(item);
         }
+        listBox.appendChild(frag);
         updateStatus();
       };
 
@@ -3021,8 +4784,8 @@
 
       let filterTimer = null;
       filterInput.addEventListener('input', () => {
-        clearTimeout(filterTimer);
-        filterTimer = setTimeout(renderCandidates, 120);
+        clearLater(filterTimer);
+        filterTimer = later(renderCandidates, 120);
       });
 
       toolbar.addEventListener('click', (e) => {
@@ -3051,7 +4814,7 @@
 
       const load = async () => {
         const mySeq = ++loadSeq;
-        const stale = () => mySeq !== loadSeq;
+        const stale = () => mySeq !== loadSeq || paneSeq !== dialogSeq || disposed;
         setLoading(true);
         hint.textContent = '正在获取 NPC 列表…';
         const notes = [];
@@ -3064,14 +4827,15 @@
         const excludeNames = [];
         try {
           const fn = G('getCurrentCharacterName');
-          if (fn) { const n = await callApi(fn); if (n) excludeNames.push(n); }
-        } catch (e) { log('读取当前角色名失败，NPC 扫描未排除主角色'); }
+          if (fn) { const n = await callWithTimeout(fn, [], 30000, 'getCurrentCharacterName'); if (n) excludeNames.push(n); }
+        } catch (e) { log('读取当前角色名失败，NPC 扫描未排除主角色'); notes.push('主角色名读取失败，未排除'); }
         try {
           const fn = G('getCurrentPersonaName');
-          if (fn) { const n = await callApi(fn); if (n) excludeNames.push(n); }
-        } catch (e) { log('读取当前人设名失败，NPC 扫描未排除人设'); }
+          if (fn) { const n = await callWithTimeout(fn, [], 30000, 'getCurrentPersonaName'); if (n) excludeNames.push(n); }
+        } catch (e) { log('读取当前人设名失败，NPC 扫描未排除人设'); notes.push('人设名读取失败，未排除'); }
         // 群聊时当前角色名为空，群成员本就是可发言角色，单独排除
-        for (const n of getGroupMemberNames()) excludeNames.push(n);
+        const groupMembers = getGroupMemberNames();
+        for (const n of groupMembers) excludeNames.push(n);
         lastExcludeNames = excludeNames.slice();
 
         /* 来源一：世界书（角色卡绑定 + 聊天世界书，可选全局） */
@@ -3080,77 +4844,72 @@
           if (!fnGet) {
             notes.push('世界书接口不可用');
           } else {
-            const names = [];
-            try {
-              const fnChar = G('getCharWorldbookNames');
-              if (fnChar) {
-                const binds = await callApi(fnChar, 'current');
-                if (binds && binds.primary) names.push(binds.primary);
-                if (binds && Array.isArray(binds.additional)) names.push(...binds.additional);
-              }
-            } catch (e) {
-              logError('读取角色卡世界书绑定失败', e);
-            }
-            try {
-              const fnChatWb = G('getChatWorldbookName');
-              if (fnChatWb) {
-                const chatWb = await callApi(fnChatWb, 'current');
-                if (chatWb) names.push(chatWb);
-              }
-            } catch (e) {
-              logError('读取聊天世界书失败', e);
-            }
-            if (tgGlobal.input.checked) {
-              try {
-                const fnGlobal = G('getGlobalWorldbookNames');
-                if (fnGlobal) {
-                  const g = await callApi(fnGlobal);
-                  if (Array.isArray(g)) names.push(...g);
-                }
-              } catch (e) { /* ignore */ }
-            }
-
-            const uniq = [...new Set(names.filter(Boolean))];
+            const uniq = await collectWorldbookNames({
+              includeChat: true,
+              includeGlobal: tgGlobal.input.checked,
+              groupMembers,
+              stale,
+            }, notes);
+            if (stale()) return;
             if (!uniq.length) notes.push('没找到绑定的世界书');
             for (const wbName of uniq) {
               if (stale()) return;
               try {
-                const entries = await callApi(fnGet, wbName);
+                const entries = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
                 wbCount++;
                 const cands = worldbookNpcCandidates(Array.isArray(entries) ? entries : [], wbName)
-                  .filter((c) => c.score >= 1);
+                  .filter((c) => c.score >= -2);
                 for (const c of cands) {
                   rawCandidates.push({ ...c, sources: ['worldbook'] });
                   dictionary.push({ name: c.name, aliases: c.aliases });
                 }
               } catch (e) {
                 logError(`读取世界书「${wbName}」失败`, e);
+                notes.push(`世界书「${wbName}」读取失败`);
               }
             }
           }
         }
 
-        /* 来源二：角色卡开场白里的说话人 */
+        /* 来源二：开场白说话人（聊天第 0 楼当前页优先，备选页只计出现不累计） */
         if (tgGreeting.input.checked) {
           try {
-            const fnChar = G('getCharacter');
-            if (!fnChar) {
-              notes.push('开场白接口不可用');
-            } else {
-              const ch = await callApi(fnChar, 'current');
-              const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
-              for (const g of greetings) {
-                for (const s of extractSpeakerNames(String(g || ''))) {
-                  rawCandidates.push({
-                    name: s.name, aliases: [], score: 3, count: s.count,
-                    preview: s.snippet, snippets: [s.snippet], sources: ['greeting'],
-                  });
-                }
+            const texts = [];
+            try {
+              const fnMsgs = G('getChatMessages');
+              if (fnMsgs) {
+                const floor0 = await callWithTimeout(fnMsgs, [0, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages');
+                const first = Array.isArray(floor0) ? floor0[0] : null;
+                if (first && first.message) texts.push(String(first.message));
               }
-              if (!greetings.length) notes.push('开场白里没找到说话人标签');
+            } catch (e) { logWarn('读取聊天第 0 楼失败，开场白改用角色卡 first_messages', e); notes.push('聊天第 0 楼读取失败'); }
+            const fnChar = G('getCharacter');
+            if (fnChar) {
+              const ch = await callWithTimeout(fnChar, ['current'], 30000, 'getCharacter');
+              const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
+              for (const g of greetings) if (g) texts.push(String(g));
+            } else if (!texts.length) {
+              notes.push('开场白接口不可用');
             }
+            const seenGreeting = new Map();
+            for (const text of texts) {
+              for (const sp of extractSpeakerNames(text, { dictionary })) {
+                const key = npcCompareKey(sp.name);
+                if (!seenGreeting.has(key)) seenGreeting.set(key, sp);
+              }
+            }
+            for (const sp of seenGreeting.values()) {
+              rawCandidates.push({
+                name: sp.name, aliases: [],
+                score: sp.strongCount > 0 || sp.count >= 2 ? 3 : 2,
+                count: 1, firstMessageId: 0,
+                preview: sp.snippet, snippets: [sp.snippet], sources: ['greeting'],
+              });
+            }
+            if (!texts.length) notes.push('开场白里没找到说话人标签');
           } catch (e) {
-            log('读取开场白失败（可能没打开角色卡）');
+            logWarn('读取开场白失败（可能没打开角色卡）', e);
+            notes.push('开场白读取失败');
           }
         }
 
@@ -3162,10 +4921,10 @@
             if (!fnLast || !fnMsgs) {
               notes.push('聊天记录接口不可用');
             } else {
-              const last = await callApi(fnLast);
+              const last = await callWithTimeout(fnLast, [], 30000, 'getLastMessageId');
               if (Number.isFinite(last) && last >= 0) {
                 // 显式写明选项：含隐藏楼层（被总结隐藏的早期楼层里也有 NPC），只要当前选中的消息页
-                const msgs = await callApi(fnMsgs, `0-${last}`, { hide_state: 'all', include_swipes: false });
+                const msgs = await callWithTimeout(fnMsgs, [`0-${last}`, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages');
                 const list = Array.isArray(msgs) ? msgs : [];
                 chatCount = list.length;
                 // 分块扫描并让出主线程，长聊天不会把界面冻住；分块结果靠合并去重汇总
@@ -3185,21 +4944,27 @@
             }
           } catch (e) {
             logError('扫描聊天记录失败', e);
+            notes.push('聊天记录扫描失败');
           }
         }
 
         if (stale()) return;
+        const otherStore = state.pool === 'card' ? globalStore : cardStore;
         const merged = mergeNpcCandidates(rawCandidates, {
           excludeNames,
-          existingTitles: store.entries.map((x) => x.title),
+          existingTitles: [
+            ...store.entries.map((x) => x.title),
+            ...(otherStore ? otherStore.entries.map((x) => x.title) : []),
+          ],
         });
         candidates = merged.candidates;
         checked.clear();
         // 世界书里已停用的条目不自动勾选（仍可手动勾）
         for (const c of candidates) if (c.score >= 4 && c.enabled !== false) checked.add(c.name);
 
-        hint.textContent = `已扫描 ${wbCount} 本世界书、${chatCount} 条聊天记录，找到 ${candidates.length} 个 NPC 候选`
+        hint.textContent = `已成功扫描 ${wbCount} 本世界书、${chatCount} 条聊天记录，找到 ${candidates.length} 个 NPC 候选`
           + (merged.excludedCount ? `（另有 ${merged.excludedCount} 个已在池里或为主角色/人设，已跳过）` : '')
+          + (merged.truncatedCount ? `（候选过多，已截断 ${merged.truncatedCount} 个）` : '')
           + (notes.length ? `；${notes.join('；')}` : '');
         log(`NPC 列表扫描完成：候选 ${candidates.length} 个，跳过 ${merged.excludedCount} 个`);
         setLoading(false);
@@ -3209,6 +4974,7 @@
       const runLoad = () => {
         load().catch((e) => {
           logError('NPC 列表扫描失败', e);
+          if (paneSeq !== dialogSeq || disposed) return;
           setLoading(false);
           hint.textContent = 'NPC 列表扫描失败，详情见日志，可点「重新扫描」再试。';
         });
@@ -3218,41 +4984,76 @@
       }
       rescanBtn.addEventListener('click', () => runLoad());
 
-      /* ---- AI 辅助提取（设置里开启后才出现；纯本地扫描仍是默认路径） ---- */
+      /* ---- AI 辅助提取（全局单飞、generation_id 可停、120 秒超时、结果代际校验） ---- */
       const runAiExtract = async () => {
+        if (aiExtractState.running) {
+          toast('AI 提取正在进行中，请稍候', 'warning');
+          return;
+        }
         const fnRaw = G('generateRaw');
         const fnGen = G('generate');
         if (!fnRaw && !fnGen) {
           toast('当前酒馆助手没有生成接口，无法 AI 提取', 'warning');
           return;
         }
+        const mySeq = ++aiExtractState.seq;
+        const generationId = `rpt-${TOKEN}-${mySeq}`;
+        aiExtractState.running = true;
+        aiExtractState.generationId = generationId;
+        const stale = () => mySeq !== aiExtractState.seq || paneSeq !== dialogSeq || disposed;
         setLoading(true);
-        hint.textContent = '正在用当前模型提取 NPC（静默生成，不占发送按钮）…';
+        hint.textContent = '正在用当前模型提取 NPC（静默生成，不占发送按钮；总时限 120 秒，含读取文本与降级重试）…';
+        // 总预算封顶：数据读取 + 生成 + 降级重试共用 120 秒，不叠加第二个完整超时
+        const deadline = Date.now() + 120000;
+        const remaining = () => Math.max(0, deadline - Date.now());
+        const readWithBudget = (fn, args, label) => {
+          if (remaining() <= 0) {
+            const err = new Error('AI 提取超时（总时限 120 秒，含读取阶段）');
+            err.isTimeout = true;
+            return Promise.reject(err);
+          }
+          return callWithTimeout(fn, args, remaining(), label);
+        };
         try {
-          // 摘录：开场白 + 近期聊天，截断到约 6000 字，控制费用与上下文占用
           const parts = [];
+          // 开场白优先聊天第 0 楼当前页，取不到再用 first_messages[0]
+          let greetingText = '';
           try {
-            const fnChar = G('getCharacter');
-            if (fnChar) {
-              const ch = await callApi(fnChar, 'current');
-              const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
-              if (greetings.length) parts.push(`【开场白】\n${sliceSafe(greetings[0] || '', 2000)}`);
+            const fnMsgs = G('getChatMessages');
+            if (fnMsgs) {
+              const floor0 = await readWithBudget(fnMsgs, [0, { hide_state: 'all', include_swipes: false }], 'getChatMessages');
+              const first = Array.isArray(floor0) ? floor0[0] : null;
+              if (first && first.message) greetingText = String(first.message);
             }
-          } catch (e) { log('AI 提取读取开场白失败，跳过这部分'); }
+          } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取聊天第 0 楼失败', e); }
+          if (!greetingText) {
+            try {
+              const fnChar = G('getCharacter');
+              if (fnChar) {
+                const ch = await readWithBudget(fnChar, ['current'], 'getCharacter');
+                const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
+                if (greetings.length) greetingText = String(greetings[0] || '');
+              }
+            } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取开场白失败，跳过这部分', e); }
+          }
+          if (greetingText) parts.push(`【开场白】\n${sliceSafe(greetingText, 2000)}`);
+          if (stale()) return;
           try {
             const fnLast = G('getLastMessageId');
             const fnMsgs = G('getChatMessages');
             if (fnLast && fnMsgs) {
-              const last = await callApi(fnLast);
+              const last = await readWithBudget(fnLast, [], 'getLastMessageId');
               if (Number.isFinite(last) && last >= 0) {
                 const from = Math.max(0, last - 29);
-                const msgs = await callApi(fnMsgs, `${from}-${last}`, { hide_state: 'all', include_swipes: false });
+                const msgs = await readWithBudget(fnMsgs,
+                  [`${from}-${last}`, { hide_state: 'unhidden', include_swipes: false }], 'getChatMessages');
                 const lines = (Array.isArray(msgs) ? msgs : [])
                   .map((m) => `${m && m.name ? m.name : ''}：${sliceSafe(m && m.message ? m.message : '', 300)}`);
                 if (lines.length) parts.push(`【近期聊天】\n${lines.join('\n')}`);
               }
             }
-          } catch (e) { log('AI 提取读取聊天记录失败，跳过这部分'); }
+          } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取聊天记录失败，跳过这部分', e); }
+          if (stale()) return;
 
           const excerpt = sliceSafe(parts.join('\n\n'), 6000);
           if (!excerpt.trim()) {
@@ -3260,62 +5061,111 @@
             hint.textContent = 'AI 提取没有可用文本。';
             return;
           }
-
           const excludeText = lastExcludeNames.filter(Boolean).join('、');
           const systemPrompt = '你是一个人名提取工具。从用户给出的角色扮演文本里，提取所有登场人物的名字（NPC 与配角）。'
             + '只返回一个 JSON 字符串数组，例如 ["徐渭","沈砚"]，不要解释、不要代码围栏。'
             + '不要地点、组织、物品名；不要代词与泛称；同一个人只出现一次。'
             + (excludeText ? `以下名字不要返回：${excludeText}。` : '');
+
+          const withTimeout = (promise) => {
+            let timer = null;
+            const budget = remaining();
+            if (budget <= 0) {
+              guardThenable(promise, 'AI 生成');
+              const err = new Error('AI 提取超时（总时限 120 秒，含读取阶段）');
+              err.isTimeout = true;
+              return Promise.reject(err);
+            }
+            const timeout = new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                try {
+                  const stop = G('stopGenerationById') || GScript('stopGenerationById');
+                  if (stop && aiExtractState.generationId) {
+                    guardThenable(stop(aiExtractState.generationId), 'stopGenerationById');
+                  }
+                } catch (e) { /* ignore */ }
+                const err = new Error('AI 提取超时（总时限 120 秒，含读取阶段）');
+                err.isTimeout = true;
+                reject(err);
+              }, budget);
+            });
+            return Promise.race([promise, timeout]).then(
+              (v) => { clearTimeout(timer); return v; },
+              (e) => { clearTimeout(timer); throw e; },
+            );
+          };
+          const callGenerate = (genId) => callApi(fnGen, {
+            generation_id: genId,
+            user_input: `${systemPrompt}\n\n${excerpt}`,
+            should_stream: false,
+            should_silence: true,
+            max_chat_history: 0,
+          });
+
           let result;
           if (fnRaw) {
-            result = await callApi(fnRaw, {
-              ordered_prompts: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: excerpt },
-              ],
-              should_stream: false,
-              should_silence: true,
-            });
+            try {
+              result = await withTimeout(callApi(fnRaw, {
+                generation_id: generationId,
+                ordered_prompts: [
+                  { role: 'system', content: systemPrompt },
+                  { role: 'user', content: excerpt },
+                ],
+                should_stream: false,
+                should_silence: true,
+                max_chat_history: 0,
+              }));
+            } catch (e) {
+              if (stale() || !fnGen || (e && e.isTimeout) || remaining() <= 0) throw e;
+              logWarn('generateRaw 失败，降级 generate 重试（共用总时限）', e);
+              const fallbackId = `${generationId}-fallback`;
+              aiExtractState.generationId = fallbackId;
+              result = await withTimeout(callGenerate(fallbackId));
+            }
           } else {
-            result = await callApi(fnGen, {
-              user_input: `${systemPrompt}\n\n${excerpt}`,
-              should_stream: false,
-              should_silence: true,
-            });
+            result = await withTimeout(callGenerate(generationId));
           }
-          // 酒馆助手 4.11+ 开启思考返回时结果可能是 { content, reasoning }
+          if (stale()) return;
           const text = typeof result === 'string' ? result
             : (result && typeof result.content === 'string' ? result.content : '');
           const names = parseAiNpcNames(text);
           if (!names.length) {
             toast('AI 没有提取到可用的人名', 'warning');
             hint.textContent = 'AI 提取完成，但没有可用人名（返回内容无法解析或为空）。';
-            logWarn(`AI 提取返回无法解析：${String(text).slice(0, 200)}`);
+            logWarn(`AI 提取返回无法解析：${sliceSafe(String(text), 200)}`);
             return;
           }
-
-          // 并入现有候选：与本地候选去重、排除主角色/人设/已有条目；
-          // AI 新名字默认不勾选，已勾选状态保持不变
           const aiRaw = names.map((name) => ({
             name, aliases: [], score: 2, count: 0,
             preview: 'AI 辅助提取', snippets: [], sources: ['ai'],
           }));
+          const otherStore = state.pool === 'card' ? globalStore : cardStore;
           const merged = mergeNpcCandidates([...candidates, ...aiRaw], {
             excludeNames: lastExcludeNames,
-            existingTitles: store.entries.map((x) => x.title),
+            existingTitles: [
+              ...store.entries.map((x) => x.title),
+              ...(otherStore ? otherStore.entries.map((x) => x.title) : []),
+            ],
           });
+          if (stale()) return;
           const before = new Set(candidates.map((c) => c.name));
           candidates = merged.candidates;
           const added = candidates.filter((c) => !before.has(c.name)).length;
-          hint.textContent = `AI 提取到 ${names.length} 个名字，新并入候选 ${added} 个（带 AI 标签，默认不勾选，请自行确认）。`;
+          hint.textContent = `AI 提取到 ${names.length} 个名字，新并入候选 ${added} 个（带 AI 标签，默认不勾选，请自行确认）。`
+            + (merged.truncatedCount ? `（候选过多，已截断 ${merged.truncatedCount} 个）` : '');
           log(`AI 辅助 NPC 提取完成：返回 ${names.length} 个名字，新并入 ${added} 个`);
           renderCandidates();
         } catch (e) {
+          if (stale()) return;
           logError('AI 辅助提取失败', e);
           toast('AI 提取失败：' + (e && e.message ? e.message : e), 'error');
           hint.textContent = 'AI 提取失败（可能是没有可用模型或接口报错），详情见日志。本地扫描结果不受影响。';
         } finally {
-          setLoading(false);
+          if (mySeq === aiExtractState.seq) {
+            aiExtractState.running = false;
+            aiExtractState.generationId = '';
+          }
+          if (!stale()) setLoading(false);
         }
       };
 
@@ -3342,10 +5192,9 @@
 
             const picked = candidates.filter((c) => checked.has(c.name));
             const res = await mutateStore(state.pool, (live) => {
-              const titles = live.entries.map((x) => x.title);
+              const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const c of picked) {
-                const title = uniqueTitle(c.name, titles);
-                titles.push(title);
+                const title = allocateTitle(c.name);
                 const wb = c.worldbookEntries && c.worldbookEntries[0];
                 live.entries.push(normalizeEntry({
                   title,
@@ -3360,9 +5209,7 @@
                   updatedAt: Date.now(),
                 }));
                 for (const w of c.worldbookEntries || []) {
-                  const imp = live.importedWorldbookEntries;
-                  if (!imp[w.worldbook]) imp[w.worldbook] = [];
-                  if (!imp[w.worldbook].includes(w.entryName)) imp[w.worldbook].push(w.entryName);
+                  addImportedWorldbookEntry(live, w.worldbook, w.entryName);
                 }
               }
             });
@@ -3373,11 +5220,11 @@
               toast(`已导入 ${picked.length} 个 NPC`, 'success');
             }
             e.target.disabled = false;
-            if (res.ok) closeModal();
+            if (res.ok) closeModal(modalToken);
           },
         });
       const actions = el('div', { class: 'rpt-actions' }, [
-        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => closeModal() }),
+        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
         importBtn,
       ]);
 
@@ -3397,13 +5244,15 @@
     /* ---- 批量粘贴 ---- */
     buildPastePane = () => {
       const area = el('textarea', {
+        id: 'rpt-paste-names',
         class: 'rpt-textarea',
         placeholder: '一行一个名字，例如：\n徐渭\n沈砚\n柳娘',
       });
+      pasteArea = area;
       area.style.minHeight = '180px';
 
       pane.appendChild(el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '名字列表' }),
+        el('label', { class: 'rpt-label', for: 'rpt-paste-names', text: '名字列表' }),
         area,
         el('div', { class: 'rpt-hint', text: '每行生成一个条目，注入内容自动填成「名字：“|”」，生成后可以逐个改。' }),
       ]));
@@ -3411,22 +5260,27 @@
       const stats = el('div', { class: 'rpt-hint' });
       const refresh = () => {
         const n = area.value.split('\n').map((s) => s.trim()).filter(Boolean).length;
-        stats.textContent = n ? `将生成 ${n} 个条目` : '';
+        stats.textContent = n > LIMITS.pasteNames
+          ? `名字太多：${n} 个，单次最多 ${LIMITS.pasteNames} 个，请分批粘贴`
+          : (n ? `将生成 ${n} 个条目` : '');
       };
       area.addEventListener('input', refresh);
       pane.appendChild(stats);
 
       const doImport = async () => {
-        const names = area.value.split('\n').map((s) => s.trim()).filter(Boolean);
+        const names = area.value.split('\n').map((s) => stripInvisible(s).trim()).filter(Boolean);
         if (!names.length) { toast('请先粘贴名字', 'warning'); return false; }
+        if (names.length > LIMITS.pasteNames) {
+          toast(`名字太多：${names.length} 个，单次最多 ${LIMITS.pasteNames} 个，请分批粘贴`, 'warning');
+          return false;
+        }
         if (!storeStillValid(state.pool, store)) return false;
 
         let added = 0;
         const res = await mutateStore(state.pool, (live) => {
-          const titles = live.entries.map((x) => x.title);
+          const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
           for (const name of names) {
-            const title = uniqueTitle(name, titles);
-            titles.push(title);
+            const title = allocateTitle(name);
             live.entries.push(normalizeEntry({
               title,
               desc: '',
@@ -3447,14 +5301,14 @@
       };
 
       const actions = el('div', { class: 'rpt-actions' }, [
-        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => closeModal() }),
+        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
         el('button', {
           class: 'rpt-btn rpt-primary', text: '导入', type: 'button',
           onclick: async (e) => {
             e.target.disabled = true;
             const ok = await doImport();
             e.target.disabled = false;
-            if (ok) closeModal();
+            if (ok) closeModal(modalToken);
           },
         }),
       ]);
@@ -3463,11 +5317,13 @@
 
     /* ---- 世界书扫描 ---- */
     buildWorldbookPane = () => {
+      const paneSeq = dialogSeq;
+      let wbLoadSeq = 0;
       const hint = el('div', { class: 'rpt-hint', text: '正在读取世界书…' });
       pane.appendChild(hint);
 
       const status = el('div', { class: 'rpt-hint' });
-      const filterInput = el('input', { class: 'rpt-input', type: 'text', placeholder: '🔍 过滤条目名或内容…' });
+      const filterInput = el('input', { class: 'rpt-input', type: 'text', placeholder: '🔍 过滤条目名或内容…', 'aria-label': '过滤世界书条目' });
       const listBox = el('div', { class: 'rpt-check-list' });
       const toolbar = el('div', { class: 'rpt-row' }, [
         el('button', { class: 'rpt-btn', text: '全选', type: 'button' }),
@@ -3480,28 +5336,30 @@
       ]);
 
       let candidates = [];
-      // 按候选对象记勾选状态：不同世界书里的同名条目是两条不同的候选，各记各的
+      // 勾选按 worldbook+name 复合键记：不同世界书同名条目各记各的，重载不串
       const checked = new Set();
+      const checkKey = (c) => `${c.worldbook}\u0000${c.name}`;
 
       const renderCandidates = () => {
         listBox.textContent = '';
         const kw = filterInput.value;
         const shown = candidates.filter((c) => {
-          const k = String(kw || '').trim().toLowerCase();
+          const k = searchKey(String(kw || '').trim());
           if (!k) return true;
-          return c.name.toLowerCase().includes(k) || c.preview.toLowerCase().includes(k);
+          return searchKey(c.name).includes(k) || searchKey(c.preview).includes(k);
         });
 
         if (!shown.length) {
           listBox.appendChild(el('div', { class: 'rpt-hint', text: candidates.length ? '没有匹配的条目。' : '没有可导入的新条目。' }));
         }
 
+        const frag = doc.createDocumentFragment();
         for (const c of shown) {
-          const cb = el('input', { type: 'checkbox' });
-          cb.checked = checked.has(c);
+          const cb = el('input', { type: 'checkbox', 'aria-label': `选择世界书条目：${c.name}` });
+          cb.checked = checked.has(checkKey(c));
           cb.addEventListener('change', () => {
-            if (cb.checked) checked.add(c);
-            else checked.delete(c);
+            if (cb.checked) checked.add(checkKey(c));
+            else checked.delete(checkKey(c));
             updateStatus();
           });
           const item = el('label', { class: 'rpt-check-item' }, [
@@ -3511,8 +5369,9 @@
               c.preview ? el('div', { class: 'rpt-check-preview', title: c.preview, text: c.preview }) : null,
             ]),
           ]);
-          listBox.appendChild(item);
+          frag.appendChild(item);
         }
+        listBox.appendChild(frag);
         updateStatus();
       };
 
@@ -3522,8 +5381,8 @@
 
       let filterTimer = null;
       filterInput.addEventListener('input', () => {
-        clearTimeout(filterTimer);
-        filterTimer = setTimeout(renderCandidates, 120);
+        clearLater(filterTimer);
+        filterTimer = later(renderCandidates, 120);
       });
 
       toolbar.addEventListener('click', (e) => {
@@ -3531,69 +5390,69 @@
         if (!btn) return;
         const kw = String(filterInput.value || '').trim().toLowerCase();
         const visible = candidates.filter((c) => !kw || c.name.toLowerCase().includes(kw) || c.preview.toLowerCase().includes(kw));
-        if (btn.textContent === '全选') visible.forEach((c) => checked.add(c));
-        else if (btn.textContent === '全不选') visible.forEach((c) => checked.delete(c));
-        else visible.forEach((c) => { if (checked.has(c)) checked.delete(c); else checked.add(c); });
+        if (btn.textContent === '全选') visible.forEach((c) => checked.add(checkKey(c)));
+        else if (btn.textContent === '全不选') visible.forEach((c) => checked.delete(checkKey(c)));
+        else visible.forEach((c) => {
+          if (checked.has(checkKey(c))) checked.delete(checkKey(c));
+          else checked.add(checkKey(c));
+        });
         renderCandidates();
       });
 
       const load = async () => {
-        const fnChar = G('getCharWorldbookNames');
-        const fnGlobal = G('getGlobalWorldbookNames');
+        const mySeq = ++wbLoadSeq;
+        const stale = () => mySeq !== wbLoadSeq || paneSeq !== dialogSeq || disposed;
         const fnGet = G('getWorldbook');
         if (!fnGet) {
           hint.textContent = '酒馆助手接口不可用，无法读取世界书。';
           return;
         }
 
-        const names = [];
-        try {
-          if (fnChar) {
-            const binds = await callApi(fnChar, 'current');
-            if (binds && binds.primary) names.push(binds.primary);
-            if (binds && Array.isArray(binds.additional)) names.push(...binds.additional);
-          }
-        } catch (e) {
-          logError('读取角色卡世界书绑定失败', e);
-        }
-
-        if (includeGlobalLabel.querySelector('input').checked && fnGlobal) {
-          try {
-            const g = await callApi(fnGlobal);
-            if (Array.isArray(g)) names.push(...g);
-          } catch (e) { /* ignore */ }
-        }
-
-        const uniq = [...new Set(names.filter(Boolean))];
+        const notes = [];
+        const uniq = await collectWorldbookNames({
+          includeGlobal: includeGlobalLabel.querySelector('input').checked,
+          stale,
+        }, notes);
+        if (stale()) return;
         if (!uniq.length) {
-          hint.textContent = '没有找到世界书。可以切到「批量粘贴」手动输入名字。';
+          hint.textContent = '没有找到世界书。可以切到「批量粘贴」手动输入名字。'
+            + (notes.length ? `（${notes.join('；')}）` : '');
           return;
         }
 
         // "已导入过"以池里真实存在的条目为准，而不是只看 importedWorldbookEntries 那份记录：
         // 那份记录在删除/改名条目时不会跟着清理，只信它会导致删掉的条目永远无法再导入。
-        const imported = {};
+        const imported = Object.create(null);
         for (const e of store.entries) {
           const src = e.source;
           if (src && src.type === 'worldbook' && src.worldbook && src.entryName) {
-            (imported[src.worldbook] = imported[src.worldbook] || []).push(src.entryName);
+            if (!Array.isArray(imported[src.worldbook])) imported[src.worldbook] = [];
+            imported[src.worldbook].push(src.entryName);
           }
         }
 
         const collected = [];
+        let okBooks = 0;
         for (const wbName of uniq) {
+          if (stale()) return;
           try {
-            const entries = await callApi(fnGet, wbName);
+            const entries = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
+            okBooks++;
             const list = Array.isArray(entries) ? entries : [];
             const cands = worldbookCandidates(list, imported[wbName] || [], '');
             for (const c of cands) collected.push({ ...c, worldbook: wbName });
           } catch (e) {
             logError(`读取世界书「${wbName}」失败`, e);
+            notes.push(`世界书「${wbName}」读取失败`);
           }
         }
 
-        candidates = collected;
-        hint.textContent = `已扫描 ${uniq.length} 本世界书：${uniq.join('、')}`;
+        if (stale()) return;
+        const truncated = Math.max(0, collected.length - 500);
+        candidates = collected.slice(0, 500);
+        hint.textContent = `已成功扫描 ${okBooks}/${uniq.length} 本世界书：${uniq.join('、')}`
+          + (truncated ? `；候选太多，只列前 500 个（截断 ${truncated} 个）` : '')
+          + (notes.length ? `；${notes.join('；')}` : '');
         renderCandidates();
       };
 
@@ -3601,11 +5460,11 @@
         candidates = [];
         checked.clear();
         listBox.textContent = '';
-        load();
+        load().catch((e) => { logError('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
       });
 
       const actions = el('div', { class: 'rpt-actions' }, [
-        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => closeModal() }),
+        el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
         el('button', {
           class: 'rpt-btn rpt-primary', text: '导入所选', type: 'button',
           onclick: async (e) => {
@@ -3613,12 +5472,11 @@
             if (!storeStillValid(state.pool, store)) return;
             e.target.disabled = true;
 
-            const picked = candidates.filter((c) => checked.has(c));
+            const picked = candidates.filter((c) => checked.has(checkKey(c)));
             const res = await mutateStore(state.pool, (live) => {
-              const titles = live.entries.map((x) => x.title);
+              const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const c of picked) {
-                const title = uniqueTitle(c.name, titles);
-                titles.push(title);
+                const title = allocateTitle(c.name);
                 live.entries.push(normalizeEntry({
                   title,
                   desc: '',
@@ -3628,9 +5486,7 @@
                   createdAt: Date.now(),
                   updatedAt: Date.now(),
                 }));
-                const imp = live.importedWorldbookEntries;
-                if (!imp[c.worldbook]) imp[c.worldbook] = [];
-                if (!imp[c.worldbook].includes(c.name)) imp[c.worldbook].push(c.name);
+                addImportedWorldbookEntry(live, c.worldbook, c.name);
               }
             });
 
@@ -3640,7 +5496,7 @@
               toast(`已导入 ${picked.length} 个条目`, 'success');
             }
             e.target.disabled = false;
-            if (res.ok) closeModal();
+            if (res.ok) closeModal(modalToken);
           },
         }),
       ]);
@@ -3653,15 +5509,23 @@
       pane.appendChild(listBox);
       pane.appendChild(status);
       pane.appendChild(actions);
-      load();
+      load().catch((e) => { logError('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
     };
 
     showModal({
-      title: `批量导入到「${poolName(state.pool)}」`,
+      title: `批量导入到「${poolName(state.pool)}`,
       contentEl: body,
       buttons: [],
       wide: true,
+      stack: true,
+      confirmClose: () => (pasteArea && pasteArea.value.trim()
+        ? '批量粘贴里还有未导入的名字，关闭会丢弃。' : ''),
+      onClose: () => {
+        dialogSeq++;
+        cancelAiExtract('弹窗关闭');
+      },
     });
+    modalToken = state.openModalToken;
 
     switchMode('npc');
   }
@@ -3676,7 +5540,7 @@
     const target = globalStore;
     if (!target) { toast('通用池不可用', 'error'); return; }
 
-    const existingTitles = new Set(target.entries.map((x) => x.title));
+    const existingTitles = new Set(target.entries.map((x) => compareKey(x.title)));
     const checked = new Set();
     const listBox = el('div', { class: 'rpt-check-list' });
     listBox.style.maxHeight = '360px';
@@ -3689,8 +5553,8 @@
           lastGroup = item.group;
           listBox.appendChild(el('div', { class: 'rpt-lib-group', text: item.group }));
         }
-        const exists = existingTitles.has(item.title);
-        const cb = el('input', { type: 'checkbox' });
+        const exists = existingTitles.has(compareKey(item.title));
+        const cb = el('input', { type: 'checkbox', 'aria-label': `选择预设：${item.title}` });
         cb.checked = checked.has(item.title);
         cb.disabled = exists;
         cb.addEventListener('change', () => {
@@ -3719,7 +5583,7 @@
 
     const status = el('div', { class: 'rpt-hint' });
     const updateStatus = () => {
-      const total = LIBRARY.filter((i) => !existingTitles.has(i.title)).length;
+      const total = LIBRARY.filter((i) => !existingTitles.has(compareKey(i.title))).length;
       status.textContent = `可添加 ${total} 项，已选 ${checked.size} 项`;
     };
 
@@ -3727,7 +5591,7 @@
       el('button', {
         class: 'rpt-btn', text: '全选', type: 'button',
         onclick: () => {
-          for (const i of LIBRARY) if (!existingTitles.has(i.title)) checked.add(i.title);
+          for (const i of LIBRARY) if (!existingTitles.has(compareKey(i.title))) checked.add(i.title);
           render();
         },
       }),
@@ -3750,6 +5614,7 @@
       title: '预设库',
       contentEl: body,
       wide: true,
+      stack: true,
       buttons: [
         { text: '取消' },
         {
@@ -3760,10 +5625,9 @@
             if (!storeStillValid('global', target)) return false;
             const picked = LIBRARY.filter((i) => checked.has(i.title));
             const res = await mutateStore('global', (live) => {
-              const titles = live.entries.map((x) => x.title);
+              const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const item of picked) {
-                const title = uniqueTitle(item.title, titles);
-                titles.push(title);
+                const title = allocateTitle(item.title);
                 live.entries.push(normalizeEntry({
                   title,
                   desc: item.desc,
@@ -3789,117 +5653,257 @@
 
   /* ==================== 自动备份 ==================== */
   // 用酒馆助手 4.12+ 的 uploadTavernFile/getTavernFile 把两池条目+设置
-  // 备份到酒馆存档的 users/files/。接口不存在（旧版酒馆助手）时整体降级：
-  // 设置里禁用开关并说明，绝不影响主流程。备份失败只记日志，不打扰用户。
+  // 备份到酒馆存档的 users/files/。接口不存在时整体降级。
+  // 无卡时备份必须先读旧备份合并本卡部分，读不到就跳过，绝不写 card:null 覆盖。
 
   const BACKUP_FILENAME = 'penguin-cue-card-backup.json';
   const BACKUP_PRERESTORE_FILENAME = 'penguin-cue-card-backup-prerestore.json';
   let backupTimer = null;
   let backupInFlight = false;
-  let backupPending = false;    // 备份进行中又有变更：结束后补跑一次，别让最新状态漏备
-  let backupSuppressed = false; // 恢复进行中：不让中间态自动备份覆盖掉好备份
+  let backupInFlightPromise = null;
+  let backupPending = false;
+  let backupPendingManual = false;
+  let backupSuppressed = false;
+  let backupGeneration = 0;
+  let restoreInFlight = false;
+  let prerestoreProtected = false;   // 上次恢复未成功完成：prerestore 原文件不得被重试覆盖
 
   const backupAvailable = () => !!(G('uploadTavernFile') && G('getTavernFile'));
 
-  function currentBackupPayload() {
+  function currentBackupPayload(preserved) {
+    const keep = preserved || null;
     return buildBackupPayload({
       scriptVersion: SCRIPT_VERSION,
-      cardName: getCurrentCardName(),
+      cardName: cardStore ? getCurrentCardName() : (keep ? keep.cardName : ''),
       globalEntries: globalStore ? globalStore.entries : [],
-      cardEntries: cardStore ? cardStore.entries : null,
+      cardEntries: cardStore ? cardStore.entries : (keep ? keep.card : null),
       globalImported: globalStore ? globalStore.importedWorldbookEntries : {},
-      cardImported: cardStore ? cardStore.importedWorldbookEntries : {},
+      cardImported: cardStore
+        ? cardStore.importedWorldbookEntries
+        : (keep && keep.importedWorldbookEntries ? keep.importedWorldbookEntries.card : {}),
       settings: Object.assign({}, settings),
     });
   }
 
-  /** 条目/设置变更后防抖安排一次自动备份 */
-  function scheduleAutoBackup() {
-    if (!settings.autoBackup || !backupAvailable() || backupSuppressed) {
-      // 开关已关/恢复中：把之前排队的也一并取消，关了就是关了
-      clearTimeout(backupTimer);
-      backupTimer = null;
-      return;
+  /** 读一份备份文件并解析；失败抛错（调用方决定跳过/中止） */
+  async function readBackupFile(filename) {
+    const fnGet = G('getTavernFile');
+    if (!fnGet) throw new Error('getTavernFile 接口不可用');
+    const response = await callWithTimeout(fnGet, [filename], 30000, 'getTavernFile');
+    if (response && response.ok === false) {
+      const err = new Error(`读取备份文件失败（HTTP ${response.status || '?'}）`);
+      err.status = response.status;
+      throw err;
     }
-    clearTimeout(backupTimer);
-    backupTimer = setTimeout(() => { void doBackup({ silent: true }); }, 1500);
+    let data = null;
+    if (response && typeof response.json === 'function') data = await response.json();
+    else if (response && typeof response.text === 'function') data = JSON.parse(await response.text());
+    const parsed = parseBackupPayload(data);
+    if (!parsed) throw new Error('备份文件内容无法识别');
+    return parsed;
   }
 
   /**
-   * 执行一次备份。silent=true（自动）时失败只记日志；
-   * 手动时用 toast 报告结果。返回是否成功。
+   * 生成备份 payload：无卡时先读现有备份合并其本卡部分。
+   * 旧备份不存在（404）时可以新建；其它读失败/解析失败返回 null 跳过，
+   * 避免把可能存在的旧本卡部分覆盖掉。prerestore 同理。
    */
-  async function doBackup(opts = {}) {
+  async function buildBackupPayloadPreservingCard(existingFilename) {
+    if (cardStore) return currentBackupPayload();
+    try {
+      const existing = await readBackupFile(existingFilename);
+      log('无角色卡备份：已合并旧备份的本卡部分');
+      return currentBackupPayload(existing);
+    } catch (e) {
+      if (e && (e.status === 404 || /HTTP 404/.test(String(e.message || '')))) {
+        log('无角色卡备份：旧备份不存在，新建备份');
+        return currentBackupPayload(null);
+      }
+      logWarn('无角色卡且读不到旧备份，已跳过本次备份以免覆盖旧备份的本卡部分', e);
+      return null;
+    }
+  }
+
+  /** 条目/设置变更后防抖安排一次自动备份 */
+  function scheduleAutoBackup() {
+    if (disposed || !isActiveInstance()) return;
+    if (!settings.autoBackup || !backupAvailable() || backupSuppressed) {
+      clearLater(backupTimer);
+      backupTimer = null;
+      return;
+    }
+    clearLater(backupTimer);
+    backupTimer = later(() => { void doBackup({ silent: true }); }, 1500);
+  }
+
+  /**
+   * 执行一次备份。手动备份 pending 不受自动开关影响；
+   * 恢复进行中手动备份排队到恢复后，自动备份直接抑制。
+   */
+  function doBackup(opts = {}) {
     const silent = !!opts.silent;
-    // 自动备份在真正执行前再查一次开关：排队期间用户可能已经关掉了
-    if (silent && (!settings.autoBackup || backupSuppressed)) return false;
-    const fnUpload = G('uploadTavernFile');
-    if (!fnUpload) {
+    if (disposed || !isActiveInstance()) return Promise.resolve(false);
+    if (silent && (!settings.autoBackup || backupSuppressed)) return Promise.resolve(false);
+    if (backupSuppressed && !silent) {
+      backupPendingManual = true;
+      toast('恢复进行中，备份已排队，恢复完成后自动执行');
+      return Promise.resolve(false);
+    }
+    if (!G('uploadTavernFile')) {
       if (!silent) toast('自动备份需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
-      return false;
+      return Promise.resolve(false);
+    }
+    // 通用池读失败/getter 缺失时内存里是空池+默认设置，备份会覆盖好备份，必须跳过
+    if (dataReadFailed.global || !G('getVariables')) {
+      logWarn('通用池读取失败或 getVariables 缺失，已跳过备份以免用空数据覆盖旧备份');
+      setStatus('备份已跳过：通用池读取失败');
+      if (!silent) toast('通用池读取失败，已跳过备份以免覆盖旧备份，请刷新页面后再试', 'warning');
+      return Promise.resolve(false);
+    }
+    if (dataReadFailed.card && cardStore) {
+      logWarn('本卡池读取失败，已跳过备份以免覆盖旧备份的本卡部分');
+      setStatus('备份已跳过：本卡池读取失败');
+      if (!silent) toast('本卡池读取失败，已跳过备份以免覆盖旧备份，请刷新页面后再试', 'warning');
+      return Promise.resolve(false);
     }
     if (backupInFlight) {
-      backupPending = true;
-      return false;
+      if (silent) backupPending = true;
+      else backupPendingManual = true;
+      return Promise.resolve(false);
     }
     backupInFlight = true;
-    try {
-      const payload = currentBackupPayload();
-      const base64 = utf8ToBase64(JSON.stringify(payload, null, 2));
-      // 返回的是实际存储文件名，可能与期望不同；之后读取/删除都要用它
-      const actual = await callApi(fnUpload, BACKUP_FILENAME, base64);
-      const actualName = typeof actual === 'string' && actual ? actual : BACKUP_FILENAME;
-      const previous = settings.backupFileName;
-      settings.backupFileName = actualName;
-      settings.lastBackupAt = Date.now();
-      // 实际文件名变了就删掉旧文件，保持 files 里只有一份备份
-      if (previous && previous !== actualName) {
-        try {
-          const fnDelete = G('deleteTavernFile');
-          if (fnDelete) await callApi(fnDelete, previous);
-        } catch (e) { log('删除旧备份文件失败（不影响新备份）', e); }
+    const generation = backupGeneration;
+    const run = (async () => {
+      try {
+        const payload = await buildBackupPayloadPreservingCard(
+          settings.backupFileName || BACKUP_FILENAME,
+        );
+        if (!payload) {
+          if (!silent) toast('没有打开角色卡且读不到旧备份，已跳过备份以免覆盖旧备份', 'warning');
+          return false;
+        }
+        if (disposed || generation !== backupGeneration) {
+          logWarn('备份已被恢复/卸载作废，未上传');
+          return false;
+        }
+        const base64 = utf8ToBase64(JSON.stringify(payload));
+        const actual = await callWithTimeout(G('uploadTavernFile'), [BACKUP_FILENAME, base64], 30000, 'uploadTavernFile');
+        // 返回非字符串/非法文件名一律按失败处理：不删旧文件、不更新 lastBackupAt
+        if (typeof actual !== 'string' || !validBackupFileName(actual)) {
+          logError(`uploadTavernFile 返回值不合法（${actual && typeof actual === 'object' ? JSON.stringify(actual) : String(actual)}），按备份失败处理，未删旧文件`);
+          if (!silent) toast('备份失败：服务器未返回合法文件名，旧备份保留', 'error');
+          return false;
+        }
+        const actualName = actual;
+        if (disposed || generation !== backupGeneration) {
+          logWarn('备份上传完成时恢复已开始，旧上传不更新设置、不删文件');
+          return false;
+        }
+        const previous = settings.backupFileName;
+        const previousAt = settings.lastBackupAt;
+        settings.backupFileName = actualName;
+        settings.lastBackupAt = Date.now();
+        // 新文件名先持久化，成功后才删旧文件
+        const persisted = await saveStore('global');
+        if (!persisted) {
+          settings.backupFileName = previous;
+          settings.lastBackupAt = previousAt;
+          logWarn('备份文件名落盘失败，保留旧备份文件不删');
+          if (!silent) toast('备份文件已上传，但文件名保存失败', 'warning');
+          return false;
+        }
+        if (previous && previous !== actualName && isOwnBackupFileName(previous)) {
+          try {
+            const fnDelete = G('deleteTavernFile');
+            if (fnDelete) await callWithTimeout(fnDelete, [previous], 30000, 'deleteTavernFile');
+          } catch (e) { logWarn('删除旧备份文件失败（不影响新备份）', e); }
+        }
+        log(`自动备份完成：${actualName}（通用 ${payload.global.length} 条，本卡 ${payload.card ? payload.card.length : '无卡'} 条）`);
+        if (!silent) toast('备份完成', 'success');
+        return true;
+      } catch (e) {
+        logError('自动备份失败', e);
+        if (!silent) toast('备份失败：' + (e && e.message ? e.message : e), 'error');
+        return false;
+      } finally {
+        backupInFlight = false;
+        backupInFlightPromise = null;
+        if (backupPendingManual && !backupSuppressed && !disposed) {
+          backupPendingManual = false;
+          backupPending = false;
+          void doBackup({ silent: false });
+        } else if (backupPending) {
+          backupPending = false;
+          scheduleAutoBackup();
+        }
       }
-      // 把实际文件名落盘；这一步失败不算备份失败，下次会重新上传
-      try { await saveStore('global'); } catch (e) { /* ignore */ }
-      log(`自动备份完成：${actualName}（通用 ${payload.global.length} 条，本卡 ${payload.card ? payload.card.length : '无卡'} 条）`);
-      if (!silent) toast('备份完成', 'success');
-      return true;
-    } catch (e) {
-      logError('自动备份失败', e);
-      if (!silent) toast('备份失败：' + (e && e.message ? e.message : e), 'error');
-      return false;
+    })();
+    backupInFlightPromise = run;
+    return run;
+  }
+
+  /** 从备份恢复：与备份互斥、防重复点击、双池捕获校验、部分成功如实报告 */
+  async function restoreFromBackup() {
+    if (restoreInFlight) {
+      toast('恢复正在进行中，请稍候', 'warning');
+      return;
+    }
+    if (!G('getTavernFile')) {
+      toast('从备份恢复需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
+      return;
+    }
+    restoreInFlight = true;
+    backupSuppressed = true;
+    clearLater(backupTimer);
+    backupTimer = null;
+    backupPending = false;
+    let succeeded = false;
+    try {
+      // 等在途备份落盘后再读备份，旧上传不会在恢复后覆盖
+      if (backupInFlightPromise) {
+        try { await backupInFlightPromise; } catch (e) { /* 备份失败不挡恢复 */ }
+      }
+      backupGeneration++;
+      succeeded = await restoreFromBackupInner();
     } finally {
-      backupInFlight = false;
-      if (backupPending) {
-        backupPending = false;
+      backupSuppressed = false;
+      restoreInFlight = false;
+      if (backupPendingManual && !disposed) {
+        backupPendingManual = false;
+        void doBackup({ silent: false });
+      } else if (succeeded) {
         scheduleAutoBackup();
       }
     }
   }
 
-  /** 从备份恢复：整池替换 + 确认；恢复前先把当前数据另存一份，恢复错了还能找回来 */
-  async function restoreFromBackup() {
-    const fnGet = G('getTavernFile');
-    if (!fnGet) {
-      toast('从备份恢复需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
-      return;
-    }
+  async function restoreFromBackupInner() {
+    const captured = {
+      global: globalStore,
+      card: cardStore,
+      cardName: getCurrentCardName(),
+    };
+    const completed = [];
+    const checkStage = (pool) => {
+      const live = pool === 'card' ? cardStore : globalStore;
+      const cardNameChanged = pool === 'card' && captured.card
+        && getCurrentCardName() !== captured.cardName;
+      if (live !== captured[pool] || cardNameChanged) {
+        const doneText = completed.length ? `已完成：${completed.join('、')}；` : '尚未恢复任何部分；';
+        toast(`恢复已中止：聊天或角色卡已切换。${doneText}其余部分未恢复`, 'error');
+        logWarn(`恢复中止（${poolName(pool)}池已切换），已完成：${completed.join('、') || '无'}`);
+        return false;
+      }
+      return true;
+    };
+
     let backup;
     try {
-      const response = await callApi(fnGet, settings.backupFileName || BACKUP_FILENAME);
-      if (response && response.ok === false) throw new Error(`读取备份文件失败（HTTP ${response.status || '?'}）`);
-      let data = null;
-      if (response && typeof response.json === 'function') data = await response.json();
-      else if (response && typeof response.text === 'function') data = JSON.parse(await response.text());
-      backup = parseBackupPayload(data);
+      backup = await readBackupFile(settings.backupFileName || BACKUP_FILENAME);
     } catch (e) {
       logError('读取备份失败', e);
       toast('读取备份失败：' + (e && e.message ? e.message : e), 'error');
-      return;
-    }
-    if (!backup) {
-      toast('备份文件内容无法识别（可能还没有备份过）', 'warning');
-      return;
+      return false;
     }
 
     const when = backup.backedUpAt
@@ -3921,17 +5925,29 @@
       el('br'),
       backup.settings ? '设置也会恢复为备份时的样子。' : '备份里没有设置，不恢复设置。',
       '恢复前会把当前数据另存为 prerestore 备份文件。',
-    ], { danger: true, okText: '确认恢复' });
-    if (!ok) return;
+    ], { danger: true, okText: '确认恢复', stack: true });
+    if (!ok) return false;
+    if (disposed) return false;
 
-    // 恢复前另存当前数据。另存失败意味着恢复错了找不回来，必须再确认一次，
-    // 不能只记日志就继续（v1.4.0 的问题）
     try {
       const fnUpload = G('uploadTavernFile');
-      if (fnUpload) {
-        await callApi(fnUpload, BACKUP_PRERESTORE_FILENAME,
-          utf8ToBase64(JSON.stringify(currentBackupPayload(), null, 2)));
-        log(`恢复前已另存当前数据：${BACKUP_PRERESTORE_FILENAME}`);
+      if (!fnUpload) throw new Error('uploadTavernFile 接口不可用，无法另存当前数据');
+      const prePayload = await buildBackupPayloadPreservingCard(BACKUP_PRERESTORE_FILENAME);
+      if (!prePayload) throw new Error('无卡且读不到旧 prerestore 备份');
+      // 上次恢复未成功完成时，原 prerestore 是最后的完整数据，重试另存新名不覆盖它
+      const preName = prerestoreProtected
+        ? `penguin-cue-card-backup-prerestore-${Date.now()}.json`
+        : BACKUP_PRERESTORE_FILENAME;
+      const preActual = await callWithTimeout(fnUpload,
+        [preName, utf8ToBase64(JSON.stringify(prePayload))], 30000, 'uploadTavernFile');
+      if (typeof preActual !== 'string' || !validBackupFileName(preActual)) {
+        throw new Error('uploadTavernFile 未返回合法文件名，另存未确认成功');
+      }
+      prerestoreProtected = true;
+      log(`恢复前已另存当前数据：${preActual}`
+        + (preName !== BACKUP_PRERESTORE_FILENAME ? '（保留原 prerestore 不覆盖）' : ''));
+      if (preName !== BACKUP_PRERESTORE_FILENAME) {
+        toast(`已保留原 prerestore，本次另存为 ${preActual}`, 'warning');
       }
     } catch (e) {
       logError('恢复前另存当前数据失败', e);
@@ -3939,67 +5955,82 @@
         '恢复前另存当前数据失败，继续恢复的话，当前数据将无法找回。',
         el('br'),
         '确定还要继续恢复吗？',
-      ], { danger: true, okText: '仍要恢复' });
-      if (!goOn) return;
+      ], { danger: true, okText: '仍要恢复', stack: true });
+      if (!goOn) return false;
     }
 
-    // 恢复期间抑制自动备份，免得半恢复的中间态把好备份覆盖掉
-    backupSuppressed = true;
-    clearTimeout(backupTimer);
-    backupTimer = null;
-    try {
-      if (backup.global) {
-        const res = await mutateStore('global', (live) => {
-          live.entries = backup.global;
-          if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.global) {
-            live.importedWorldbookEntries = backup.importedWorldbookEntries.global;
-          }
-        });
-        if (!res.ok) { toast('恢复通用池失败，已中止', 'error'); return; }
-      }
-      if (backup.card && cardStore) {
-        const res = await mutateStore('card', (live) => {
-          live.entries = backup.card;
-          if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.card) {
-            live.importedWorldbookEntries = backup.importedWorldbookEntries.card;
-          }
-        });
-        if (!res.ok) { toast('恢复本卡池失败（通用池已恢复）', 'error'); return; }
-      }
-      if (backup.settings) {
-        const keepFileName = settings.backupFileName;
-        const keepLastBackupAt = settings.lastBackupAt;
-        settings = sanitizeSettings(backup.settings);
-        settings.backupFileName = keepFileName || settings.backupFileName;
-        settings.lastBackupAt = Math.max(keepLastBackupAt || 0, settings.lastBackupAt || 0);
-        await saveStore('global');
-        buildBall();
-        const panel = doc.getElementById(PANEL_ID);
-        if (panel) applyTheme(panel);
-      }
-    } finally {
-      backupSuppressed = false;
+    if (backup.global) {
+      if (!checkStage('global')) return false;
+      const res = await mutateStore('global', (live) => {
+        live.entries = dedupeEntryIds(backup.global.map((e) => normalizeEntry(e)));
+        if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.global) {
+          live.importedWorldbookEntries = sanitizeImportedWorldbookEntries(
+            backup.importedWorldbookEntries.global,
+          );
+        }
+      }, { expectedStore: captured.global, skipBackup: true });
+      if (!res.ok) { toast('恢复通用池失败，已中止（尚未恢复任何部分）', 'error'); return false; }
+      completed.push('通用池');
     }
+    if (backup.card && captured.card) {
+      if (!checkStage('card')) return false;
+      const res = await mutateStore('card', (live) => {
+        live.entries = dedupeEntryIds(backup.card.map((e) => normalizeEntry(e)));
+        if (backup.importedWorldbookEntries && backup.importedWorldbookEntries.card) {
+          live.importedWorldbookEntries = sanitizeImportedWorldbookEntries(
+            backup.importedWorldbookEntries.card,
+          );
+        }
+      }, { expectedStore: captured.card, skipBackup: true });
+      if (!res.ok) {
+        toast(`恢复本卡池失败（已完成：${completed.join('、') || '无'}）`, 'error');
+        return false;
+      }
+      completed.push('本卡池');
+    }
+    if (backup.settings) {
+      if (!checkStage('global')) return false;
+      const oldSettings = settings;
+      const keepFileName = settings.backupFileName;
+      const keepLastBackupAt = settings.lastBackupAt;
+      const restored = sanitizeSettings(backup.settings);
+      restored.backupFileName = keepFileName || restored.backupFileName;
+      restored.lastBackupAt = Math.max(keepLastBackupAt || 0, restored.lastBackupAt || 0);
+      settings = restored;
+      const saved = await saveStore('global', captured.global);
+      if (!saved || globalStore !== captured.global) {
+        if (settings === restored) settings = oldSettings;
+        buildBall();
+        applyThemeAll();
+        toast(`恢复设置失败（已完成：${completed.join('、') || '无'}；设置未恢复）`, 'error');
+        renderAll();
+        return false;
+      }
+      completed.push('设置');
+      buildBall();
+      applyThemeAll();
+    }
+    prerestoreProtected = false;
     state.groupFilter = null;
     state.selectedId = null;
     renderAll();
     setStatus('已从备份恢复');
     toast('已从备份恢复', 'success');
     log(`已从备份恢复（备份时间 ${when}）`);
-    scheduleAutoBackup();
+    return true;
   }
 
   /* ==================== 设置 ==================== */
 
   function openSettings() {
-    const modeSelect = el('select', { class: 'rpt-input' }, [
+    const modeSelect = el('select', { id: 'rpt-setting-inject-mode', class: 'rpt-input' }, [
       el('option', { value: 'append', text: '追加到末尾（默认）' }),
       el('option', { value: 'replace', text: '替换输入框全部内容' }),
       el('option', { value: 'cursor', text: '插入到当前光标处' }),
     ]);
     modeSelect.value = settings.injectMode;
 
-    const sepSelect = el('select', { class: 'rpt-input' }, [
+    const sepSelect = el('select', { id: 'rpt-setting-separator', class: 'rpt-input' }, [
       el('option', { value: 'newline', text: '另起一行（默认）' }),
       el('option', { value: 'space', text: '空一格' }),
       el('option', { value: 'none', text: '直接接上，不分隔' }),
@@ -4012,21 +6043,21 @@
     const showBall = el('input', { type: 'checkbox' });
     showBall.checked = !!settings.showFloatingBall;
 
-    const themeSelect = el('select', { class: 'rpt-input' }, [
+    const themeSelect = el('select', { id: 'rpt-setting-theme', class: 'rpt-input' }, [
       el('option', { value: 'auto', text: '跟随酒馆（自动判断明暗）' }),
       el('option', { value: 'dark', text: '始终用深色' }),
       el('option', { value: 'light', text: '始终用浅色' }),
     ]);
     themeSelect.value = settings.theme || 'auto';
 
-    const sortSelect = el('select', { class: 'rpt-input' }, [
+    const sortSelect = el('select', { id: 'rpt-setting-sort', class: 'rpt-input' }, [
       el('option', { value: 'created', text: '添加顺序（默认）' }),
       el('option', { value: 'recent', text: '最近使用在前' }),
       el('option', { value: 'frequent', text: '最常用在前' }),
     ]);
     sortSelect.value = settings.sortMode || 'created';
 
-    const hotkeySelect = el('select', { class: 'rpt-input' }, [
+    const hotkeySelect = el('select', { id: 'rpt-setting-hotkey', class: 'rpt-input' }, [
       el('option', { value: 'off', text: '关闭' }),
       el('option', { value: 'alt+p', text: 'Alt + P（默认）' }),
       el('option', { value: 'ctrl+shift+p', text: 'Ctrl + Shift + P' }),
@@ -4061,11 +6092,11 @@
         ' 标记光标落点。',
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '注入方式' }),
+        el('label', { class: 'rpt-label', for: 'rpt-setting-inject-mode', text: '注入方式' }),
         modeSelect,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '追加时与已有内容的分隔符（只对「追加」有效）' }),
+        el('label', { class: 'rpt-label', for: 'rpt-setting-separator', text: '追加时与已有内容的分隔符（只对「追加」有效）' }),
         sepSelect,
       ]),
       el('div', { class: 'rpt-row' }, [
@@ -4075,15 +6106,15 @@
         el('label', {}, [showBall, ' 显示悬浮球']),
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '面板配色' }),
+        el('label', { class: 'rpt-label', for: 'rpt-setting-theme', text: '面板配色' }),
         themeSelect,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '条目排序（置顶永远在前）' }),
+        el('label', { class: 'rpt-label', for: 'rpt-setting-sort', text: '条目排序（置顶永远在前）' }),
         sortSelect,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '打开/关闭面板快捷键' }),
+        el('label', { class: 'rpt-label', for: 'rpt-setting-hotkey', text: '打开/关闭面板快捷键' }),
         hotkeySelect,
         el('div', { class: 'rpt-hint', text: '面板打开时可用 ↑↓ 选条目、Enter 注入、Esc 关闭。若与浏览器或其他扩展冲突，换一个或关闭。' }),
       ]),
@@ -4148,36 +6179,61 @@
       ]),
     ]);
 
+    const openedStore = globalStore;
     const save = async () => {
-      settings.injectMode = modeSelect.value;
-      settings.appendSeparator = sepSelect.value;
-      settings.autoCloseAfterInject = autoClose.checked;
-      settings.showFloatingBall = showBall.checked;
-      settings.theme = themeSelect.value;
-      settings.sortMode = sortSelect.value;
-      settings.hotkey = hotkeySelect.value;
-      if (canBackup) settings.autoBackup = autoBackupBox.checked;
-      settings.aiNpcExtract = aiBox.checked;
-      // settings 是模块级单例，改动已经落在内存里了；写盘失败必须如实报错，
-      // 否则用户看到"已保存"，重载后设置又变回去。
-      const ok = await saveStore('global');
-      if (!ok) {
+      if (globalStore !== openedStore) {
+        toast('聊天或角色卡已切换，请关掉弹窗重新操作', 'warning');
+        return false;
+      }
+      const oldSettings = settings;
+      const next = Object.assign({}, settings, {
+        injectMode: modeSelect.value,
+        appendSeparator: sepSelect.value,
+        autoCloseAfterInject: autoClose.checked,
+        showFloatingBall: showBall.checked,
+        theme: themeSelect.value,
+        sortMode: sortSelect.value,
+        hotkey: hotkeySelect.value,
+        aiNpcExtract: aiBox.checked,
+      });
+      if (canBackup) next.autoBackup = autoBackupBox.checked;
+      settings = sanitizeSettings(next);
+      const applied = settings;
+      const saveRes = await awaitSave('global', openedStore);
+      if (saveRes.timedOut) return false;
+      const ok = saveRes.ok;
+      if (!ok || globalStore !== openedStore) {
+        if (settings === applied) {
+          // 保留等待期间备份更新的文件名/时间，其余回滚
+          const keepName = applied.backupFileName;
+          const keepAt = applied.lastBackupAt;
+          settings = oldSettings;
+          if (keepName !== oldSettings.backupFileName) settings.backupFileName = keepName;
+          if (keepAt !== oldSettings.lastBackupAt) settings.lastBackupAt = keepAt;
+        }
         setStatus('设置保存失败');
-        return false;                 // 保持弹窗打开，让用户重试
+        return false;
       }
       buildBall();
-      const panel = doc.getElementById(PANEL_ID);
-      if (panel) applyTheme(panel);
+      applyThemeAll();
       renderList();
       scheduleAutoBackup();
-      log(`设置已保存：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，悬浮球=${settings.showFloatingBall}，配色=${settings.theme}，排序=${settings.sortMode}，快捷键=${settings.hotkey}，自动备份=${settings.autoBackup}，AI提取=${settings.aiNpcExtract}`);
+      log(`设置已保存：${settingsSummary()}`);
       setStatus('设置已保存');
       return true;
     };
 
+    const settingsSnapshot = () => JSON.stringify([
+      modeSelect.value, sepSelect.value, autoClose.checked, showBall.checked,
+      themeSelect.value, sortSelect.value, hotkeySelect.value,
+      autoBackupBox.checked, aiBox.checked,
+    ]);
+    const initialSettings = settingsSnapshot();
     showModal({
       title: '设置',
       contentEl: body,
+      confirmClose: () => (settingsSnapshot() !== initialSettings
+        ? '设置已经修改但还没有保存，关闭会丢弃这些修改。' : ''),
       buttons: [
         { text: '取消' },
         { text: '保存', primary: true, onClick: save },
@@ -4188,15 +6244,15 @@
   /* ==================== 清空数据 ==================== */
 
   /** 清空指定池（走 mutateStore，失败会回滚） */
-  async function clearOnePool(pool) {
+  async function clearOnePool(pool, captured) {
     if (pool === 'card' && !cardStore) {
       toast('没有打开角色卡，无法清空本卡池', 'warning');
       return false;
     }
     const res = await mutateStore(pool, (live) => {
       live.entries = [];
-      live.importedWorldbookEntries = {};
-    });
+      live.importedWorldbookEntries = Object.create(null);
+    }, captured ? { expectedStore: captured } : {});
     if (res.ok) {
       renderAll();
       setStatus(`已清空「${poolName(pool)}」池`);
@@ -4205,32 +6261,49 @@
     return res.ok;
   }
 
-  /** 三次确认后清空 */
+  /** 三次确认后清空；开始捕获双池与卡名，每阶段前校验 */
   async function clearPools(which) {
+    const captured = { global: globalStore, card: cardStore, cardName: getCurrentCardName() };
     const label = which === 'both' ? '通用池 + 本卡池' : `「${poolName(which)}」池`;
-    const countOf = (pool) => (pool === 'card' ? (cardStore ? cardStore.entries.length : 0) : (globalStore ? globalStore.entries.length : 0));
+    const countOf = (pool) => (pool === 'card'
+      ? (captured.card ? captured.card.entries.length : 0)
+      : (captured.global ? captured.global.entries.length : 0));
     const total = which === 'both' ? countOf('global') + countOf('card') : countOf(which);
-
-    if (total === 0) { toast('要清空的池子里没有条目', 'warning'); return; }
+    if (total === 0) { toast('要清空的池子里没有条目', 'warning'); return false; }
 
     const steps = [
       `即将清空 ${label}，共 ${total} 条。这个操作不可撤销，确定继续吗？`,
       [`再确认一次：${label} 的条目会被`, el('b', { text: '全部删除' }), '，包括标题、描述和注入内容。'],
       `最后一次确认：删除后无法恢复（除非你之前导出过备份）。真的清空吗？`,
     ];
-
     for (let i = 0; i < steps.length; i++) {
-      // eslint-disable-next-line no-await-in-loop
       const ok = await askConfirm(
         `清空 ${label}（第 ${i + 1}/3 次确认）`,
         steps[i],
-        { danger: true, okText: i === 2 ? '确认清空' : '继续' },
+        { danger: true, okText: i === 2 ? '确认清空' : '继续', stack: true },
       );
-      if (!ok) { toast('已取消清空'); return; }
+      if (!ok) { toast('已取消清空'); return false; }
     }
 
-    if (which === 'global' || which === 'both') await clearOnePool('global');
-    if ((which === 'card' || which === 'both') && cardStore) await clearOnePool('card');
+    const completed = [];
+    const stages = which === 'both' ? ['global', 'card'] : [which];
+    for (const pool of stages) {
+      if (pool === 'card' && !captured.card) continue;
+      const live = pool === 'card' ? cardStore : globalStore;
+      const cardNameChanged = pool === 'card' && getCurrentCardName() !== captured.cardName;
+      if (live !== captured[pool] || cardNameChanged) {
+        toast(`清空已中止：聊天或角色卡已切换。已完成：${completed.join('、') || '无'}；其余未清空`, 'error');
+        logWarn(`清空中止（${poolName(pool)}池已切换），已完成：${completed.join('、') || '无'}`);
+        return false;
+      }
+      const ok = await clearOnePool(pool, captured[pool]);
+      if (!ok) {
+        toast(`清空「${poolName(pool)}」池失败（已完成：${completed.join('、') || '无'}）`, 'error');
+        return false;
+      }
+      completed.push(`${poolName(pool)}池`);
+    }
+    return true;
   }
 
   function openClearData() {
@@ -4238,13 +6311,15 @@
     const gCount = globalStore ? globalStore.entries.length : 0;
     const cCount = cardStore ? cardStore.entries.length : 0;
 
+    let clearToken = 0;
     const makeBtn = (text, which, disabled) => {
       const btn = el('button', {
         class: 'rpt-btn rpt-danger', text, type: 'button',
         onclick: async () => {
-          closeModal();
-          // 等弹窗关闭再弹确认，避免确认框叠在设置框上
-          setTimeout(() => { void clearPools(which); }, 0);
+          btn.disabled = true;
+          const ok = await clearPools(which);
+          btn.disabled = !!disabled;
+          if (ok) closeModal(clearToken);   // 回到设置弹窗（压栈恢复）
         },
       });
       btn.disabled = !!disabled;
@@ -4281,8 +6356,10 @@
     showModal({
       title: '清空数据',
       contentEl: body,
+      stack: true,
       buttons: [{ text: '取消' }],
     });
+    clearToken = state.openModalToken;
   }
 
   /* ==================== 导出 ==================== */
@@ -4292,7 +6369,7 @@
     const cCount = cardStore ? cardStore.entries.length : 0;
     const hasCard = !!cardStore;
 
-    const target = el('select', { class: 'rpt-input' }, [
+    const target = el('select', { id: 'rpt-export-target', class: 'rpt-input' }, [
       el('option', { value: 'global', text: `通用池（${gCount} 条）` }),
       el('option', { value: 'card', text: hasCard ? `本卡池（${cCount} 条）` : '本卡池（没有打开角色卡）' }),
       el('option', { value: 'both', text: `两个都导（${gCount} + ${cCount} 条）` }),
@@ -4306,7 +6383,7 @@
 
     const body = el('div', {}, [
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '导出哪些条目' }),
+        el('label', { class: 'rpt-label', for: 'rpt-export-target', text: '导出哪些条目' }),
         target,
       ]),
       el('div', { class: 'rpt-hint' }, [
@@ -4318,6 +6395,7 @@
     showModal({
       title: '导出条目',
       contentEl: body,
+      stack: true,
       buttons: [
         { text: '取消' },
         {
@@ -4371,19 +6449,27 @@
       const ctx = st.getContext();
       if (!ctx || !ctx.groupId || !Array.isArray(ctx.groups) || !Array.isArray(ctx.characters)) return [];
       const group = ctx.groups.find((g) => g && String(g.id) === String(ctx.groupId));
-      if (!group || !Array.isArray(group.members)) return [];
+      if (!group || !Array.isArray(group.members)) {
+        logWarn('群聊成员映射失败：找不到当前群组或成员列表，NPC 扫描未排除群成员');
+        return [];
+      }
       const byAvatar = new Map();
       for (const c of ctx.characters) {
         if (c && c.avatar && c.name) byAvatar.set(String(c.avatar), String(c.name));
       }
       const names = [];
+      const unmapped = [];
       for (const m of group.members) {
         const n = byAvatar.get(String(m));
         if (n && !names.includes(n)) names.push(n);
+        else if (!n) unmapped.push(String(m));
+      }
+      if (unmapped.length) {
+        logWarn(`群聊成员映射失败：${unmapped.length} 个成员找不到对应角色（${unmapped.slice(0, 3).join('、')}）`);
       }
       return names;
     } catch (e) {
-      log('读取群聊成员失败，NPC 扫描未排除群成员');
+      logWarn('读取群聊成员失败，NPC 扫描未排除群成员', e);
       return [];
     }
   }
@@ -4401,7 +6487,7 @@
       doc.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      later(() => { try { guardThenable(URL.revokeObjectURL(url), 'revokeObjectURL'); } catch (e) { /* ignore */ } }, 2000);
       toast(`已导出 ${count} 条`, 'success');
     } catch (e) {
       // 下载不可用（某些内嵌环境）：退回复制到剪贴板；确认成功后才报"已复制"，失败走默认错误提示
@@ -4413,37 +6499,48 @@
 
   /* ==================== 导入 ==================== */
 
-  /** 把导入文件解析成「每个池要导入哪些条目」 */
-  function parseImportPayload(data) {
-    if (!data || typeof data !== 'object') return null;
-    // 新格式：global / card 分开；旧格式（v1.0.0）：entries 就是通用池
-    const out = { global: null, card: null, cardName: '' };
-    if (Array.isArray(data.global)) out.global = data.global;
-    if (Array.isArray(data.card)) out.card = data.card;
-    if (out.global === null && out.card === null && Array.isArray(data.entries)) {
-      out.global = data.entries;
-    }
-    if (typeof data.cardName === 'string') out.cardName = data.cardName;
-    if (out.global === null && out.card === null) return null;
-    return out;
-  }
-
   function openImportJson() {
-    const area = el('textarea', { class: 'rpt-textarea', placeholder: '把导出的 JSON 粘贴到这里' });
+    let importToken = 0;
+    const area = el('textarea', {
+      id: 'rpt-import-json', class: 'rpt-textarea', placeholder: '把导出的 JSON 粘贴到这里',
+    });
     area.style.minHeight = '160px';
     const fileInput = el('input', { type: 'file', accept: '.json,application/json' });
     fileInput.style.display = 'none';
+    let fileSeq = 0;
     fileInput.addEventListener('change', () => {
       const f = fileInput.files && fileInput.files[0];
       if (!f) return;
+      if (Number.isFinite(f.size) && f.size > LIMITS.importFileBytes) {
+        toast(`导入文件太大：${(f.size / 1024 / 1024).toFixed(1)}MB，上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
+        return;
+      }
+      const mySeq = ++fileSeq;
+      const valueAtSelect = area.value;
       const reader = new FileReader();
-      reader.onload = () => { area.value = String(reader.result || ''); };
-      reader.readAsText(f);
+      reader.onload = () => {
+        if (mySeq !== fileSeq) return;
+        if (area.value !== valueAtSelect) {
+          logWarn('导入文件读取完成时粘贴内容已被修改，未覆盖');
+          toast('粘贴内容已被修改，文件内容未覆盖', 'warning');
+          return;
+        }
+        area.value = String(reader.result || '');
+      };
+      reader.onerror = () => {
+        if (mySeq !== fileSeq) return;
+        logError('读取导入文件失败', reader.error);
+        toast('读取导入文件失败，请改用粘贴 JSON', 'error');
+      };
+      try { reader.readAsText(f); } catch (e) {
+        logError('读取导入文件失败', e);
+        toast('读取导入文件失败，请改用粘贴 JSON', 'error');
+      }
     });
 
     const body = el('div', {}, [
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', text: '粘贴 JSON' }),
+        el('label', { class: 'rpt-label', for: 'rpt-import-json', text: '粘贴 JSON' }),
         area,
         el('div', { class: 'rpt-hint' }, [
           el('button', { class: 'rpt-btn', text: '选择文件…', type: 'button', onclick: () => fileInput.click() }),
@@ -4454,6 +6551,10 @@
     ]);
 
     const doImport = async () => {
+      if (area.value.length > LIMITS.importFileBytes) {
+        toast(`导入内容太大：约 ${(area.value.length / 1024 / 1024).toFixed(1)}MB，上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
+        return false;
+      }
       let data;
       try {
         data = JSON.parse(area.value);
@@ -4467,12 +6568,48 @@
         return false;
       }
 
-      const gIncoming = (parsed.global || []).map(normalizeEntry);
-      const cIncoming = (parsed.card || []).map(normalizeEntry);
+      const warnings = parsed.warnings || [];
+      if (warnings.length) {
+        logWarn(`导入文件有被忽略的内容：${warnings.join('；')}`);
+        toast(`导入文件有被忽略的内容：${warnings.join('；')}`, 'warning');
+      }
+      // incoming 条目带全局索引：冲突选择按索引记录，同名多条不共用键
+      const totalIncoming = (parsed.global || []).length + (parsed.card || []).length;
+      if (totalIncoming > LIMITS.importEntries) {
+        toast(`导入条目太多：${totalIncoming} 条，单次最多 ${LIMITS.importEntries} 条`, 'error');
+        return false;
+      }
+      const dropOversized = (list) => {
+        const kept = list.filter((e) => {
+          const r = e && typeof e === 'object' ? e : {};
+          return String(r.title || '').length <= LIMITS.entryTitle
+            && String(r.desc || '').length <= LIMITS.entryDesc
+            && String(r.content || '').length <= LIMITS.entryContent;
+        });
+        const dropped = list.length - kept.length;
+        if (dropped) {
+          warnings.push(`${dropped} 条超过长度上限（标题 ${LIMITS.entryTitle} / 描述 ${LIMITS.entryDesc} / 内容 ${LIMITS.entryContent} 字），已拒绝导入`);
+          logWarn(`导入拒绝 ${dropped} 条超长条目`);
+        }
+        return kept;
+      };
+      const dropInvisibleTitles = (list) => {
+        const kept = list.filter((e) => stripInvisible(e.title).trim());
+        const dropped = list.length - kept.length;
+        if (dropped) {
+          warnings.push(`${dropped} 条标题为空或纯不可见字符，已拒绝导入`);
+          logWarn(`导入拒绝 ${dropped} 条空/不可见标题条目`);
+        }
+        return kept;
+      };
+      const gIncoming = dedupeEntryIds(dropInvisibleTitles(dropOversized(parsed.global || []).map(normalizeEntry)))
+        .map((entry, i) => ({ entry, index: i }));
+      const cIncoming = dedupeEntryIds(dropInvisibleTitles(dropOversized(parsed.card || []).map(normalizeEntry)))
+        .map((entry, i) => ({ entry, index: gIncoming.length + i }));
       const cardAvailable = !!cardStore;
       const sourceCardName = parsed.cardName || '';
+      const completedPools = new Set();
 
-      /** 按目标选择算出「每个池要导入哪些条目」 */
       const plan = (which) => {
         const out = { global: [], card: [] };
         if (which === 'global') {
@@ -4482,7 +6619,6 @@
         } else {
           out.global = gIncoming.slice();
           out.card = cIncoming.slice();
-          // 没有角色卡时本卡条目无处可放，退回通用池
           if (!cardAvailable && out.card.length) {
             out.global = out.global.concat(out.card);
             out.card = [];
@@ -4491,8 +6627,7 @@
         return out;
       };
 
-      // ---- 目标选择 ----
-      const targetSelect = el('select', { class: 'rpt-input' }, [
+      const targetSelect = el('select', { id: 'rpt-import-target', class: 'rpt-input' }, [
         el('option', { value: 'bySource', text: '按来源归位（通用→通用池，本卡→本卡池）' }),
         el('option', { value: 'global', text: '全部导入通用池' }),
         el('option', { value: 'card', text: cardAvailable ? '全部导入本卡池' : '全部导入本卡池（没有打开角色卡）' }),
@@ -4500,8 +6635,7 @@
       const cardOpt = targetSelect.querySelector('option[value="card"]');
       if (!cardAvailable && cardOpt) cardOpt.disabled = true;
       if (!cardAvailable) targetSelect.value = 'global';
-      else if (!cIncoming.length && gIncoming.length) targetSelect.value = 'bySource';
-      else if (!gIncoming.length && cIncoming.length) targetSelect.value = 'bySource';
+      else targetSelect.value = 'bySource';
 
       const summary = el('div', { class: 'rpt-hint' });
       const conflictBox = el('div', {});
@@ -4510,7 +6644,6 @@
       const renderPlan = () => {
         const which = targetSelect.value;
         const p = plan(which);
-
         summary.textContent = '';
         summary.appendChild(doc.createTextNode(
           `文件里：通用池 ${gIncoming.length} 条${sourceCardName ? `，来自「${sourceCardName}」的本卡池 ${cIncoming.length} 条` : cIncoming.length ? `，本卡池 ${cIncoming.length} 条` : ''}。`,
@@ -4523,26 +6656,49 @@
           summary.appendChild(el('br'));
           summary.appendChild(doc.createTextNode('（没有打开角色卡，本卡池条目已改投通用池）'));
         }
-
-        // 冲突检测
+        if (warnings.length) {
+          summary.appendChild(el('br'));
+          summary.appendChild(doc.createTextNode(`注意：${warnings.join('；')}`));
+        }
         resolutions.clear();
         conflictBox.textContent = '';
         const conflicts = [];
         for (const pool of ['global', 'card']) {
           const store = pool === 'card' ? cardStore : globalStore;
           if (!store) continue;
-          for (const entry of p[pool]) {
-            const dup = store.entries.find((x) => x.title === entry.title);
-            if (dup) conflicts.push({ pool, entry, dup });
+          const byTitle = new Map();
+          for (const x of store.entries) {
+            const k = compareKey(x.title);
+            if (!byTitle.has(k)) byTitle.set(k, x);
+          }
+          for (const item of p[pool]) {
+            const dup = byTitle.get(compareKey(item.entry.title));
+            if (dup) conflicts.push({ pool, item, dup });
           }
         }
         if (!conflicts.length) return;
-
-        conflictBox.appendChild(el('div', { class: 'rpt-hint', text: `有 ${conflicts.length} 个标题重名，请逐个选择处理方式：` }));
+        for (const { pool, item } of conflicts) resolutions.set(`${pool}::${item.index}`, 'skip');
+        const bulkSelect = el('select', { class: 'rpt-input', 'aria-label': '重名条目批量处理方式' }, [
+          el('option', { value: '', text: '批量处理全部重名…' }),
+          el('option', { value: 'skip', text: '全部保留我的（跳过）' }),
+          el('option', { value: 'theirs', text: '全部用对方的覆盖' }),
+          el('option', { value: 'both', text: '全部两个都留' }),
+        ]);
+        bulkSelect.addEventListener('change', () => {
+          if (!bulkSelect.value) return;
+          for (const { pool, item } of conflicts) resolutions.set(`${pool}::${item.index}`, bulkSelect.value);
+          conflictBox.querySelectorAll('select[data-conflict]').forEach((sel) => { sel.value = bulkSelect.value; });
+        });
+        conflictBox.appendChild(el('div', { class: 'rpt-hint', text: `有 ${conflicts.length} 个标题重名，请逐个选择处理方式（也可批量处理）：` }));
+        conflictBox.appendChild(bulkSelect);
         const listBox = el('div', { class: 'rpt-check-list' });
-        for (const { pool, entry, dup } of conflicts) {
-          const key = `${pool}::${entry.title}`;
-          const sel = el('select', { class: 'rpt-input' }, [
+        const shownConflicts = conflicts.slice(0, 200);
+        for (const { pool, item, dup } of shownConflicts) {
+          const key = `${pool}::${item.index}`;
+          const sel = el('select', {
+            class: 'rpt-input', 'aria-label': `重名条目处理：${item.entry.title}`,
+            dataset: { conflict: '1' },
+          }, [
             el('option', { value: 'skip', text: '保留我的（跳过这条）' }),
             el('option', { value: 'theirs', text: '用对方的覆盖' }),
             el('option', { value: 'both', text: '两个都留' }),
@@ -4551,21 +6707,27 @@
           resolutions.set(key, 'skip');
           listBox.appendChild(el('div', { class: 'rpt-check-item' }, [
             el('div', { class: 'rpt-check-main' }, [
-              el('div', { class: 'rpt-check-name', text: `${entry.title}　（${poolName(pool)}池）` }),
+              el('div', { class: 'rpt-check-name', text: `${item.entry.title}　（${poolName(pool)}池）` }),
               el('div', { class: 'rpt-check-preview', text: `我的：${dup.content || '（空）'}` }),
-              el('div', { class: 'rpt-check-preview', text: `对方：${entry.content || '（空）'}` }),
+              el('div', { class: 'rpt-check-preview', text: `对方：${item.entry.content || '（空）'}` }),
               sel,
             ]),
           ]));
         }
         conflictBox.appendChild(listBox);
+        if (conflicts.length > shownConflicts.length) {
+          conflictBox.appendChild(el('div', {
+            class: 'rpt-hint',
+            text: `只显示前 ${shownConflicts.length} 个冲突，其余 ${conflicts.length - shownConflicts.length} 个默认「保留我的」，可用上方批量处理统一改。`,
+          }));
+        }
       };
 
       targetSelect.addEventListener('change', renderPlan);
 
       const body = el('div', {}, [
         el('div', { class: 'rpt-field' }, [
-          el('label', { class: 'rpt-label', text: '导入到哪' }),
+          el('label', { class: 'rpt-label', for: 'rpt-import-target', text: '导入到哪' }),
           targetSelect,
         ]),
         summary,
@@ -4575,86 +6737,124 @@
       const apply = async () => {
         const which = targetSelect.value;
         const p = plan(which);
+        // 每次尝试计数重置，incoming 深拷贝，重试不被上次改动污染
         let added = 0;
         let replaced = 0;
-
-        // 在任何 await 之前把两个池的引用捕获下来。之前这里是"取出后立刻和自己比"，
-        // 恒为真、形同虚设——切了聊天之后循环里重新取到的已经是新卡，守卫照样放行，
-        // 导入结果会落进新角色卡，而 CHAT_CHANGED 那边还弹过"操作已取消"。
+        let skipped = 0;
         const captured = { global: globalStore, card: cardStore };
-
+        const doneThisRun = [];
         for (const pool of ['global', 'card']) {
           const list = p[pool];
-          if (!list.length) continue;
-          if (!storeStillValid(pool, captured[pool])) return false;
-
-          // 文件自己内部的重名（两个池并成一个池导入，或导出前把标题改重了）不在冲突列表里，
-          // 用户没机会选：同一个标题从第二条起按「两个都留」处理，不能悄悄丢掉
+          if (!list.length || completedPools.has(pool)) continue;
+          if (!storeStillValid(pool, captured[pool])) {
+            if (completedPools.size || doneThisRun.length) {
+              toast(`导入部分完成：${[...completedPools].map((x) => `${poolName(x)}池`).join('、')}已导入，${poolName(pool)}池未导入`, 'warning');
+            }
+            return false;
+          }
           const seenInFile = new Set();
-          // eslint-disable-next-line no-await-in-loop
           const res = await mutateStore(pool, (live) => {
-            for (const entry of list) {
-              // 文件里的 id 可能与池里已有条目重复（手改过或第三方拼接）。
-              // 重了会让两条条目在界面上不可区分，点击永远命中第一条。
-              if (live.entries.some((x) => x.id === entry.id)) entry.id = newId();
-
-              const idx = live.entries.findIndex((x) => x.title === entry.title);
+            // id Set + title Map 索引，5000 条导入不逐条全表扫描
+            const idSet = new Set(live.entries.map((x) => x.id));
+            const titleIndex = new Map();
+            live.entries.forEach((x, i) => {
+              const k = compareKey(x.title);
+              if (!titleIndex.has(k)) titleIndex.set(k, i);
+            });
+            const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
+            for (const item of list) {
+              const entry = normalizeEntry(JSON.parse(JSON.stringify(item.entry)));
+              if (idSet.has(entry.id)) entry.id = newId();
+              const titleKey = compareKey(entry.title);
+              const idx = titleIndex.has(titleKey) ? titleIndex.get(titleKey) : -1;
               if (idx < 0) {
+                allocateTitle.add(entry.title);
+                titleIndex.set(titleKey, live.entries.length);
+                idSet.add(entry.id);
                 live.entries.push(entry);
                 added++;
-                seenInFile.add(entry.title);
+                seenInFile.add(titleKey);
                 continue;
               }
-              const key = `${pool}::${entry.title}`;
-              const how = seenInFile.has(entry.title) ? 'both' : resolutions.get(key);
-              seenInFile.add(entry.title);
+              const key = `${pool}::${item.index}`;
+              const how = resolutions.has(key) ? resolutions.get(key)
+                : (seenInFile.has(titleKey) ? 'both' : 'skip');
+              seenInFile.add(titleKey);
               if (how === 'theirs') {
                 entry.id = live.entries[idx].id;
                 live.entries[idx] = entry;
                 replaced++;
               } else if (how === 'both') {
-                const titles = live.entries.map((x) => x.title);
-                entry.title = uniqueTitle(entry.title, titles);
+                entry.title = allocateTitle(entry.title);
                 entry.id = newId();
+                titleIndex.set(compareKey(entry.title), live.entries.length);
+                idSet.add(entry.id);
                 live.entries.push(entry);
                 added++;
+              } else {
+                skipped++;
               }
             }
-          });
+          }, { expectedStore: captured[pool] });
           if (!res.ok) {
-            toast('导入已中止：数据池被切换或保存失败', 'error');
+            const done = [...completedPools, ...doneThisRun];
+            if (done.length) {
+              toast(`导入部分完成：${done.map((x) => `${poolName(x)}池`).join('、')}已导入（新增 ${added}，覆盖 ${replaced}），${poolName(pool)}池失败，可重试`, 'warning');
+              logWarn(`导入部分完成：已完成 ${done.join('、')}，${pool} 失败`);
+            } else {
+              toast('导入已中止：数据池被切换或保存失败', 'error');
+            }
             return false;
           }
+          completedPools.add(pool);
+          doneThisRun.push(pool);
         }
-
         renderAll();
-        setStatus(`导入完成：新增 ${added}，覆盖 ${replaced}`);
-        toast(`导入完成：新增 ${added}，覆盖 ${replaced}`, 'success');
+        const warnText = warnings.length ? `（${warnings.join('；')}）` : '';
+        setStatus(`导入完成：新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}`);
+        toast(`导入完成：新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}${warnText}`, 'success');
         return true;
       };
 
       renderPlan();
 
+      let applied = false;
       showModal({
         title: '确认导入',
         contentEl: body,
         wide: true,
+        stack: true,
+        onClose: () => {
+          // 成功后连下层导入弹窗一起关，回到设置；取消确认则保留 JSON 可改
+          if (applied) later(() => closeModal(importToken), 0);
+        },
         buttons: [
           { text: '取消' },
-          { text: '确认导入', primary: true, onClick: apply },
+          {
+            text: '确认导入', primary: true,
+            onClick: async () => {
+              const ok = await apply();
+              applied = ok;
+              return ok;
+            },
+          },
         ],
       });
-      return false; // 不关闭当前弹窗，交给确认弹窗处理
+      return false; // 确认弹窗压栈在导入弹窗之上
     };
 
     showModal({
       title: '导入条目',
       contentEl: body,
+      stack: true,
+      confirmClose: () => (area.value.trim()
+        ? '导入框里还有未导入的 JSON，关闭会丢弃。' : ''),
       buttons: [
         { text: '取消' },
         { text: '下一步', primary: true, onClick: doImport },
       ],
     });
+    importToken = state.openModalToken;
   }
 
   /* ==================== 入口与生命周期 ==================== */
@@ -4665,12 +6865,27 @@
     const eventOn = GScript('eventOn');
     if (appendBtns && getBtnEvent && eventOn) {
       try {
-        appendBtns([{ name: BUTTON_NAME, visible: true }]);
-        eventOn(getBtnEvent(BUTTON_NAME), togglePanel);
+        guardThenable(appendBtns([{ name: BUTTON_NAME, visible: true }]), 'appendInexistentScriptButtons');
+        scriptButtonEvent = getBtnEvent(BUTTON_NAME);
+        if (typeof scriptButtonEvent !== 'string' || !scriptButtonEvent) {
+          logWarn('getButtonEvent 返回的不是合法事件名，改用输入框旁的按钮');
+          scriptButtonEvent = null;
+          return false;
+        }
+        const ret = eventOn(scriptButtonEvent, togglePanel);
+        scriptButtonRegistration = ret;
+        if (ret && typeof ret.then === 'function') {
+          Promise.resolve(ret).catch((e) => {
+            if (disposed || !isActiveInstance()) return;
+            logError('脚本按钮事件注册异步失败，改用输入框旁的按钮', e);
+            toast('企鹅提词板：脚本按钮注册失败，已改用输入框旁的按钮', 'warning');
+            injectFallbackEntry();
+          });
+        }
         log(`已注册脚本按钮「${BUTTON_NAME}」`);
         return true;
       } catch (e) {
-        log('注册脚本按钮失败', e);
+        logError('注册脚本按钮失败', e);
       }
     } else {
       log('缺少脚本按钮 API，改用输入框旁的按钮');
@@ -4685,10 +6900,20 @@
     const entry = el('div', {
       id: ENTRY_ID,
       title: '企鹅提词板',
+      'aria-label': '打开企鹅提词板',
+      role: 'button',
+      tabindex: '0',
       text: '🐧',
     });
     entry.style.cssText = 'cursor:pointer;display:flex;align-items:center;justify-content:center;width:28px;height:28px;font-size:16px;';
+    applyTheme(entry);
     entry.addEventListener('click', togglePanel);
+    entry.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel();
+    });
 
     try {
       const rightForm = doc.querySelector('#rightSendForm');
@@ -4700,7 +6925,9 @@
       }
       const sheld = doc.querySelector('#form_sheld');
       if (sheld) { sheld.appendChild(entry); return; }
-      entry.style.cssText += 'position:fixed;right:12px;bottom:12px;z-index:99990;background:rgba(15,23,42,.92);border-radius:50%;color:#fff;';
+      entry.style.cssText += 'position:fixed;right:12px;bottom:12px;z-index:99990;border-radius:50%;';
+      entry.style.background = isLight() ? 'rgba(255,255,255,.94)' : 'rgba(15,23,42,.92)';
+      entry.style.color = isLight() ? '#2c2c2e' : '#fff';
       doc.body.appendChild(entry);
     } catch (e) {
       logError('注入入口按钮失败', e);
@@ -4722,8 +6949,13 @@
   }
 
   function registerGlobalHandlers() {
+    onPage(doc, 'focusin', (e) => {
+      if (!isActiveInstance()) return;
+      if (e.target && e.target.id === 'send_textarea') noteSendTextareaFocus();
+    });
     // 点击面板外部关闭（弹窗打开时不生效；点悬浮球/入口按钮/输入区不算外部）
     onPage(doc, 'mousedown', (e) => {
+      if (!isActiveInstance()) return;
       if (!panelOpen() || modalOpen()) return;
       const panel = doc.getElementById(PANEL_ID);
       if (panel && panel.contains(e.target)) return;
@@ -4732,94 +6964,166 @@
       const entry = doc.getElementById(ENTRY_ID);
       if (entry && entry.contains(e.target)) return;
       if (isInSendArea(e.target)) return;
-      closePanel();
+      closePanel('outside');
     }, true);
 
-    // 键盘：Esc 关闭（弹窗优先）；可选快捷键开关面板；
-    // 面板打开且焦点在面板内时，↑↓ 选条目、Enter 注入
+    // 键盘：Esc 关闭（弹窗优先，IME 组词中不关）；弹窗 Tab 焦点陷阱；
+    // 可选快捷键开关面板；面板打开且焦点在面板内时 ↑↓ 选条目、Enter 注入
     onPage(doc, 'keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (modalOpen()) { closeModal(); return; }
-        if (panelOpen()) closePanel();
+      if (!isActiveInstance()) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Tab' && modalOpen()) {
+        const box = state.openModalEl && state.openModalEl.querySelector('.rpt-modal');
+        const nodes = focusableNodes(box);
+        if (!nodes.length) return;
+        const idx = nodes.indexOf(doc.activeElement);
+        const next = e.shiftKey
+          ? nodes[idx <= 0 ? nodes.length - 1 : idx - 1]
+          : nodes[idx < 0 || idx === nodes.length - 1 ? 0 : idx + 1];
+        e.preventDefault();
+        e.stopPropagation();
+        focusNode(next);
         return;
       }
-      if (e.isComposing) return;
-      // 快捷键都是组合键，打字时不会误触；弹窗开着时不开关面板
+      if (e.key === 'Escape') {
+        if (modalOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          requestCloseModal();
+          return;
+        }
+        if (panelOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          closePanel('escape');
+        }
+        return;
+      }
       if (!modalOpen() && matchHotkey(e, settings.hotkey)) {
         e.preventDefault();
+        e.stopPropagation();
         togglePanel(true);
         return;
       }
       if (!panelOpen() || modalOpen()) return;
       const panel = doc.getElementById(PANEL_ID);
       if (!panel || !e.target || typeof e.target.closest !== 'function') return;
-      // 只在焦点位于面板内时接管方向键/Enter，酒馆输入框里打字不受影响
       if (!panel.contains(e.target)) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (state.flushSearch) state.flushSearch();
         if (!state.visibleIds.length) return;
         e.preventDefault();
+        e.stopPropagation();
         const idx = state.visibleIds.indexOf(state.selectedId);
         const next = e.key === 'ArrowDown'
           ? Math.min(state.visibleIds.length - 1, idx + 1)
           : Math.max(0, idx - 1);
-        state.selectedId = state.visibleIds[next < 0 ? 0 : next];
-        panel.querySelectorAll('.rpt-item').forEach((n) => {
-          const on = n.dataset.id === state.selectedId;
-          n.classList.toggle('rpt-selected', on);
-          if (on && typeof n.scrollIntoView === 'function') {
-            n.scrollIntoView({ block: 'nearest' });
-          }
-        });
+        setSelectedItem(state.visibleIds[next < 0 ? 0 : next], true);
       } else if (e.key === 'Enter') {
-        if (e.repeat) return;   // 按住回车连发不能连注入多次
-        // 搜索框里回车注入选中条目；按钮上回车保持按钮自身行为
+        if (e.repeat) return;
         const tag = e.target.tagName;
         if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        if (state.flushSearch) state.flushSearch();
         const entry = currentEntries().find((x) => x.id === state.selectedId);
         if (entry) {
           e.preventDefault();
+          e.stopPropagation();
           injectEntry(entry);
         }
       }
     });
 
-    // 窗口尺寸变化：把面板与悬浮球夹回视口
+    // 窗口尺寸变化：夹回视口；位置真的被夹动（或已有保存位置）时防抖持久化
+    let resizeTimer = null;
     onPage(host, 'resize', () => {
+      if (!isActiveInstance()) return;
+      let panelPos = null;
+      let ballPos = null;
       const panel = doc.getElementById(PANEL_ID);
       if (panel && !panel.classList.contains('rpt-hidden')) {
-        panel.style.left = clamp(parseFloat(panel.style.left) || 8, 8, Math.max(8, host.innerWidth - panel.offsetWidth - 8)) + 'px';
-        panel.style.top = clamp(parseFloat(panel.style.top) || 8, 8, Math.max(8, host.innerHeight - panel.offsetHeight - 8)) + 'px';
+        const before = `${panel.style.left}|${panel.style.top}`;
+        clampPanelToViewport();
+        if (settings.panelPosition || before !== `${panel.style.left}|${panel.style.top}`) {
+          panelPos = {
+            x: parseFloat(panel.style.left) || 8,
+            y: parseFloat(panel.style.top) || 8,
+          };
+        }
       }
       const ball = doc.getElementById(BALL_ID);
       if (ball) {
-        ball.style.left = clamp(parseFloat(ball.style.left) || 8, 8, Math.max(8, host.innerWidth - ball.offsetWidth - 8)) + 'px';
-        ball.style.top = clamp(parseFloat(ball.style.top) || 8, 8, Math.max(8, host.innerHeight - ball.offsetHeight - 8)) + 'px';
+        const before = `${ball.style.left}|${ball.style.top}`;
+        ball.style.left = clamp(parseFloat(ball.style.left) || 8, 8,
+          Math.max(8, viewportW() - (ball.offsetWidth || 46) - 8)) + 'px';
+        ball.style.top = clamp(parseFloat(ball.style.top) || 8, 8,
+          Math.max(8, viewportH() - (ball.offsetHeight || 46) - 8)) + 'px';
+        if (settings.ballPosition || before !== `${ball.style.left}|${ball.style.top}`) {
+          ballPos = {
+            x: parseFloat(ball.style.left) || 8,
+            y: parseFloat(ball.style.top) || 8,
+          };
+        }
       }
+      if (!panelPos && !ballPos) return;
+      clearLater(resizeTimer);
+      resizeTimer = later(() => {
+        const oldPanel = settings.panelPosition;
+        const oldBall = settings.ballPosition;
+        void persistSettingsChange(
+          (st) => {
+            if (panelPos) st.panelPosition = panelPos;
+            if (ballPos) st.ballPosition = ballPos;
+          },
+          (st) => {
+            if (panelPos && st.panelPosition === panelPos) st.panelPosition = oldPanel;
+            if (ballPos && st.ballPosition === ballPos) st.ballPosition = oldBall;
+          },
+        ).then((ok) => {
+          if (!ok) logWarn('窗口尺寸变化后的位置保存失败，已回滚');
+        });
+      }, 300);
     });
 
     // 切换聊天/角色卡时重载数据
     const events = (typeof tavern_events !== 'undefined' && tavern_events)
       || (host && host.tavern_events)
+      || (typeof globalThis !== 'undefined' && globalThis.tavern_events)
       || null;
     const eventOn = GScript('eventOn');
     if (events && events.CHAT_CHANGED && eventOn) {
       try {
-        eventOn(events.CHAT_CHANGED, () => {
+        const handler = () => {
+          if (!isActiveInstance()) return;
+          cancelAiExtract('切换聊天');
           log('聊天/角色卡变更，重载数据');
-          // 弹窗里缓存的是旧数据池的引用，切了上下文就必须关掉，否则保存会写错对象
           if (modalOpen()) {
-            closeModal();
+            closeAllModals();
             toast('聊天或角色卡已切换，操作已取消', 'warning');
           }
           clearUndoBar();
           state.groupFilter = null;
           state.selectedId = null;
+          if (state.clearSearch) state.clearSearch();
+          else state.keyword = '';
           loadAll();
           if (panelOpen()) renderAll();
-        });
+        };
+        const ret = eventOn(events.CHAT_CHANGED, handler);
+        chatChangedRegistration = { event: events.CHAT_CHANGED, handler, ret };
+        if (ret && typeof ret.then === 'function') {
+          Promise.resolve(ret).catch((e) => {
+            if (disposed) return;
+            logError('CHAT_CHANGED 注册异步失败，切换角色卡后需刷新页面', e);
+            toast('企鹅提词板：切换角色卡后需刷新页面（CHAT_CHANGED 注册失败）', 'warning');
+          });
+        }
       } catch (e) {
-        log('注册 CHAT_CHANGED 失败', e);
+        logError('注册 CHAT_CHANGED 失败，切换角色卡后需刷新页面', e);
+        toast('企鹅提词板：切换角色卡后需刷新页面（CHAT_CHANGED 注册失败）', 'warning');
       }
+    } else {
+      logError('CHAT_CHANGED 事件或 eventOn 接口不可用，切换角色卡后需刷新页面');
+      toast('企鹅提词板：切换角色卡后需刷新页面（CHAT_CHANGED 不可用）', 'warning');
     }
   }
 
@@ -4853,6 +7157,8 @@
     let helper = null;
     try { if (fnTavern) tavern = fnTavern(); } catch (e) { /* ignore */ }
     try { if (fnHelper) helper = fnHelper(); } catch (e) { /* ignore */ }
+    if (typeof tavern !== 'string' || !tavern.trim()) tavern = null;
+    if (typeof helper !== 'string' || !helper.trim()) helper = null;
 
     const problems = [];
     if (tavern && compareVersion(tavern, MIN_TAVERN) < 0) {
@@ -4862,6 +7168,8 @@
       problems.push(`酒馆助手需要 ${MIN_HELPER} 以上，当前 ${helper}`);
     }
 
+    if (!tavern) logWarn('取不到 SillyTavern 版本，版本门禁跳过');
+    if (!helper) logWarn('取不到酒馆助手版本，版本门禁跳过');
     if (problems.length) {
       const msg = `企鹅提词板无法启动：${problems.join('；')}`;
       logError(msg);
@@ -4872,56 +7180,110 @@
     return true;
   }
 
-  function cleanupStaleInstance() {
-    const prev = host[INSTANCE_KEY];
-    if (prev && prev !== TOKEN) {
-      console.warn(TAG, '检测到另一个实例（可能是新旧版本同时启用），本实例已接管；请到脚本库停用旧版本。');
-    }
-    host[INSTANCE_KEY] = TOKEN;
-    removeOwnNodes();
-    closeModal();
-  }
-
-  /** 清掉自己注入的所有 DOM（含 v1.0.0 用的 rni- 前缀节点，避免新旧版本并存留残骸） */
-  function removeOwnNodes() {
-    const ids = [PANEL_ID, STYLE_ID, BALL_ID, ENTRY_ID, `${ENTRY_ID}-fatal`, MODAL_ID];
-    for (const id of ids) {
-      const node = doc.getElementById(id);
-      if (node) node.remove();
-    }
-    const legacy = [
-      `${LEGACY_ID_PREFIX}panel`,
-      `${LEGACY_ID_PREFIX}style`,
-      `${LEGACY_ID_PREFIX}ball`,
-      `${LEGACY_ID_PREFIX}entry`,
-      `${LEGACY_ID_PREFIX}entry-fatal`,
-    ];
-    for (const id of legacy) {
-      const node = doc.getElementById(id);
-      if (node) node.remove();
-    }
-  }
-
-  function uninstall() {
-    // eventOn 注册的监听会随脚本关闭自动卸载，这里清理自己注入的 DOM 与页面监听
+  /** 本实例被接管/卸载时的清理：摘监听/按钮、清计时器、关弹窗、置 disposed */
+  function disposeInstance() {
+    if (disposed) return;
+    disposed = true;
+    cancelAiExtract('实例卸载');
+    clearAllTimers();
     clearTimeout(backupTimer);
     backupTimer = null;
     backupPending = false;
-    clearUndoBar();
+    backupPendingManual = false;
+    try { clearUndoBar(); } catch (e) { /* ignore */ }
     clearBallListeners();
     clearPageListeners();
-    // 实例令牌已被更新的版本接管时不要动 DOM——那已经是别人的界面了。
-    // 否则用户停用旧版本时，会把新版本的界面一起抹掉。
-    if (host[INSTANCE_KEY] === TOKEN) {
+    if (themeObserver) {
+      try { themeObserver.disconnect(); } catch (e) { /* ignore */ }
+      themeObserver = null;
+    }
+    // 摘脚本按钮与 eventOn 注册（特性检测，旧版没有就靠令牌守卫）
+    try { clearPanelDragListeners(); } catch (e) { /* ignore */ }
+    try {
+      const removeListener = GScript('eventRemoveListener');
+      if (removeListener && scriptButtonEvent) {
+        guardThenable(removeListener(scriptButtonEvent, togglePanel), 'eventRemoveListener');
+      }
+      if (removeListener && chatChangedRegistration) {
+        guardThenable(removeListener(chatChangedRegistration.event, chatChangedRegistration.handler),
+          'eventRemoveListener');
+      }
+      if (scriptButtonRegistration && typeof scriptButtonRegistration.stop === 'function') {
+        guardThenable(scriptButtonRegistration.stop(), '脚本按钮 stop');
+      }
+      if (chatChangedRegistration && chatChangedRegistration.ret
+        && typeof chatChangedRegistration.ret.stop === 'function') {
+        guardThenable(chatChangedRegistration.ret.stop(), 'CHAT_CHANGED stop');
+      }
+      const replaceBtns = GScript('replaceScriptButtons');
+      if (replaceBtns) guardThenable(replaceBtns([]), 'replaceScriptButtons');
+    } catch (e) { logWarn('摘除脚本按钮/事件监听失败', e); }
+    closeAllModals();
+  }
+
+  function cleanupStaleInstance() {
+    const prev = host[INSTANCE_KEY];
+    const prevToken = typeof prev === 'string' ? prev : (prev && prev.token);
+    if (prev && prevToken !== TOKEN) {
+      if (prev && typeof prev.dispose === 'function') {
+        try { prev.dispose(); } catch (e) { console.warn(TAG, '旧实例 dispose 失败', e); }
+      }
+      console.warn(TAG, '检测到另一个实例（可能是新旧版本同时启用），本实例已接管；请到脚本库只保留一个。');
+      toast('检测到另一个企鹅提词板实例，已接管，请到脚本库只保留一个', 'warning');
+    }
+    host[INSTANCE_KEY] = { token: TOKEN, dispose: disposeInstance };
+    removeOwnNodes();
+    closeAllModals();
+  }
+
+  /** 清掉自己注入的所有 DOM（按 id+class 全清，含旧版 rni- 前缀） */
+  function removeOwnNodes() {
+    const ids = [PANEL_ID, STYLE_ID, BALL_ID, ENTRY_ID, `${ENTRY_ID}-fatal`, MODAL_ID,
+      `${LEGACY_ID_PREFIX}panel`, `${LEGACY_ID_PREFIX}style`, `${LEGACY_ID_PREFIX}ball`,
+      `${LEGACY_ID_PREFIX}entry`, `${LEGACY_ID_PREFIX}entry-fatal`];
+    for (const id of ids) {
+      try {
+        const nodes = typeof doc.querySelectorAll === 'function'
+          ? doc.querySelectorAll(`#${id}`) : [doc.getElementById(id)];
+        for (const node of nodes || []) if (node) node.remove();
+      } catch (e) {
+        const node = doc.getElementById(id);
+        if (node) node.remove();
+      }
+    }
+    try {
+      for (const node of doc.querySelectorAll('.rpt-modal-mask') || []) node.remove();
+    } catch (e) { /* ignore */ }
+  }
+
+  function uninstall() {
+    const wasActive = instanceToken() === TOKEN;
+    disposeInstance();
+    // 令牌已被新实例接管时不要动 DOM——那已经是别人的界面了
+    if (wasActive) {
       removeOwnNodes();
       delete host[INSTANCE_KEY];
     }
-    closeModal();
   }
 
   /* ==================== 启动 ==================== */
 
   function init() {
+    // 卸载清理最先注册，挂 iframe 自身 window；后续初始化失败也能清理
+    try {
+      // 同 iframe 重跑不累积 pagehide：先摘掉上一轮的
+      const prevPagehide = window.__RPT_PAGEHIDE_HANDLER__;
+      if (prevPagehide && prevPagehide !== uninstall) {
+        try { window.removeEventListener('pagehide', prevPagehide); } catch (e) { /* ignore */ }
+        try { if (typeof $ === 'function') $(window).off('pagehide', prevPagehide); } catch (e) { /* ignore */ }
+      }
+      window.__RPT_PAGEHIDE_HANDLER__ = uninstall;
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', uninstall, { once: true });
+      } else if (typeof $ === 'function') {
+        $(window).on('pagehide', uninstall);
+      }
+    } catch (e) { /* ignore */ }
     if (!checkVersions()) return;
 
     cleanupStaleInstance();
@@ -4934,12 +7296,8 @@
     loadAll();
     buildBall();
     registerGlobalHandlers();
-
-    // 卸载清理
-    try {
-      if (typeof $ === 'function') $(window).on('pagehide', uninstall);
-      else host.addEventListener('pagehide', uninstall);
-    } catch (e) { /* ignore */ }
+    startThemeObserver();
+    applyThemeAll();
 
     log(`已加载 v${SCRIPT_VERSION}，点脚本按钮「${BUTTON_NAME}」或悬浮球打开面板`);
   }

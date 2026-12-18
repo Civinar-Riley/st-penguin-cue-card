@@ -7,34 +7,87 @@
  *
  * 产出（dist/）：
  *   企鹅提词板-v<版本>.json      固定版：完整代码打进 JSON，导入酒馆助手用
- *   企鹅提词板-v<版本>.full.js   完整 JS 源码（便于测试切片与排查）
- *   企鹅提词板-自动更新.json      自动更新版：加载器，每次打开酒馆从 CDN 拉最新发布版
+ *   企鹅提词板-v<版本>.full.js   完整 JS 源码（便于排查）
+ *   企鹅提词板-自动更新.json      自动更新版：加载器，每次打开酒馆从 CDN 拉代码
+ *                                （地址不带 tag/版本号，实际取到的版本由 CDN
+ *                                解析与缓存决定，不保证是最新版）
+ *
+ * 构建前校验：源码语法（vm.Script）、SCRIPT_VERSION 为 semver 且与
+ * package.json 的 version 一致、.script-id 结构与 UUID 合法。
+ * 任一校验失败直接报错退出，不写任何文件、不清理 dist。
+ * 写入走「临时文件 + rename」原子替换，并清掉 dist 里的旧版本产物。
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const vm = require('vm');
 
 const ROOT = __dirname;
 const SRC = path.join(ROOT, 'src', '企鹅提词板.js');
 const DIST = path.join(ROOT, 'dist');
 const ID_FILE = path.join(ROOT, '.script-id');
+const PKG_FILE = path.join(ROOT, 'package.json');
 const BUTTON_NAME = '企鹅提词板';
-// 自动更新版（加载器）从 CDN 拉代码：不带版本号 = jsdelivr 自动解析到最新的 GitHub Release
+// 自动更新版（加载器）从 CDN 拉代码。地址不带 @tag/版本号：实际取到哪一版
+// 由 CDN 的解析与缓存决定（未验证其语义，不声称是最新 Release），
+// 新版发布后可能一段时间仍拿到缓存的旧版。要锁定版本请用固定版。
 const LOADER_NAME = '企鹅提词板（自动更新）';
 const CDN_BASE = 'https://testingcf.jsdelivr.net/gh/Civinar-Riley/st-penguin-cue-card';
 const CDN_FILE = 'src/企鹅提词板.js';
+const LOADER_URL = encodeURI(`${CDN_BASE}/${CDN_FILE}`);
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+
+function fail(message) {
+  console.error(`构建失败：${message}`);
+  process.exit(1);
+}
+
+function readTextFile(file, label) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    fail(`读取${label}失败（${path.relative(ROOT, file)}）：${e.message}`);
+  }
+}
 
 // 源码统一成 LF 再打包：Windows 上 Git 默认 autocrlf=true，检出来是 CRLF，
 // 不处理的话 dist 里嵌着源码的 JSON 会随检出方式变来变去（内容其实一个字没改）
-const source = fs.readFileSync(SRC, 'utf8').replace(/\r\n/g, '\n');
+const source = readTextFile(SRC, '源码').replace(/\r\n/g, '\n');
 
-// 版本号从源码里读，只维护一处
+// 语法校验：只解析不执行
+try {
+  new vm.Script(source, { filename: 'src/企鹅提词板.js' });
+} catch (e) {
+  fail(`源码语法错误：${e.message}`);
+}
+
+// 版本号以源码 SCRIPT_VERSION 为准，package.json 必须与它一致
 const versionMatch = source.match(/const SCRIPT_VERSION = '([^']+)'/);
 if (!versionMatch) {
-  console.error('构建失败：源码里找不到 SCRIPT_VERSION');
-  process.exit(1);
+  fail('源码里找不到 SCRIPT_VERSION');
 }
 const version = versionMatch[1];
+if (!SEMVER_RE.test(version)) {
+  fail(`SCRIPT_VERSION「${version}」不是合法的 semver 版本号（应为 x.y.z 形式）`);
+}
+
+let pkg;
+try {
+  pkg = JSON.parse(readTextFile(PKG_FILE, 'package.json'));
+} catch (e) {
+  fail(`package.json 不是合法 JSON：${e.message}`);
+}
+if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+  fail('package.json 内容应为 JSON 对象');
+}
+if (typeof pkg.version !== 'string' || !SEMVER_RE.test(pkg.version)) {
+  fail(`package.json 的 version「${pkg.version}」不是合法的 semver 版本号`);
+}
+if (pkg.version !== version) {
+  fail(`版本不一致：src 的 SCRIPT_VERSION 是 ${version}，package.json 的 version 是 ${pkg.version}，请先改到一致再构建`);
+}
 const scriptName = `企鹅提词板 v${version}`;
 
 /**
@@ -45,29 +98,67 @@ const scriptName = `企鹅提词板 v${version}`;
  * 这个工具的数据不挂在脚本 id 上（条目存在全局变量和角色卡变量里），
  * 所以换 id 不会丢数据。
  */
-let idRecord = { name: '', id: '' };
-try {
-  const raw = fs.readFileSync(ID_FILE, 'utf8').trim();
-  if (raw.startsWith('{')) {
-    idRecord = JSON.parse(raw);
-  } else if (raw) {
-    idRecord = { name: '', id: raw };   // 兼容只存 uuid 的旧格式
+/**
+ * 读取 .script-id。只有文件不存在（首次构建）才生成全新记录；
+ * 文件存在但损坏/类型异常/UUID 不合法一律报错退出，绝不静默重生成——
+ * 静默换 id 会让用户导入后多出一个脚本、自动更新版也变成新脚本。
+ * 确需重置时请手动删除该文件再构建（两个 id 都会变）。
+ */
+function readIdRecord() {
+  let raw;
+  try {
+    raw = fs.readFileSync(ID_FILE, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;   // 首次构建
+    fail(`读取 .script-id 失败：${e.message}`);
   }
-} catch (e) { /* 首次构建 */ }
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch (e) {
+    fail(`.script-id 已损坏（不是合法 JSON）：${e.message}。为避免静默更换脚本 id，已停止构建；确认要重置请手动删除该文件`);
+  }
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    fail('.script-id 内容应为 JSON 对象（{ name, id, loaderId }），已停止构建；确认要重置请手动删除该文件');
+  }
+  if (typeof record.name !== 'string' || !record.name) {
+    fail('.script-id 的 name 应为非空字符串，已停止构建；确认要重置请手动删除该文件');
+  }
+  for (const field of ['id', 'loaderId']) {
+    if (typeof record[field] !== 'string' || !UUID_RE.test(record[field])) {
+      fail(`.script-id 的 ${field} 应为 UUID 字符串，实际为 ${JSON.stringify(record[field])}，已停止构建；确认要重置请手动删除该文件`);
+    }
+  }
+  if (record.id === record.loaderId) {
+    fail('.script-id 的 id 与 loaderId 不能相同（固定版与自动更新版必须是两个脚本），已停止构建');
+  }
+  return record;
+}
 
-let scriptId = idRecord.id;
-if (!scriptId || idRecord.name !== scriptName) {
+const idRecord = readIdRecord();
+let scriptId;
+let loaderId;
+let idRecordChanged = false;
+if (!idRecord) {
   scriptId = crypto.randomUUID();
-  if (idRecord.name) console.log(`名称已变更：${idRecord.name} → ${scriptName}`);
-  console.log(`生成新脚本 id：${scriptId}`);
+  loaderId = crypto.randomUUID();
+  idRecordChanged = true;
+  console.log(`首次构建，生成脚本 id：${scriptId}`);
+  console.log(`首次构建，生成自动更新版脚本 id：${loaderId}`);
+} else {
+  loaderId = idRecord.loaderId;
+  if (idRecord.name !== scriptName) {
+    do { scriptId = crypto.randomUUID(); } while (scriptId === loaderId);
+    idRecordChanged = true;
+    console.log(`名称已变更：${idRecord.name} → ${scriptName}`);
+    console.log(`生成新脚本 id：${scriptId}`);
+  } else {
+    scriptId = idRecord.id;
+  }
 }
-
-// 自动更新版的名称与 id 永远不变：用户导入一次，之后每次打开酒馆都从 CDN 拉最新发布版
-if (!idRecord.loaderId) {
-  idRecord.loaderId = crypto.randomUUID();
-  console.log(`生成自动更新版脚本 id：${idRecord.loaderId}`);
+if (scriptId === loaderId) {
+  fail('固定版 id 与自动更新版 loaderId 相同，已停止构建');
 }
-fs.writeFileSync(ID_FILE, JSON.stringify({ name: scriptName, id: scriptId, loaderId: idRecord.loaderId }, null, 2), 'utf8');
 
 const info = [
   `企鹅提词板 v${version}`,
@@ -80,7 +171,7 @@ const info = [
   '【怎么用】',
   '1. 点输入框上方的脚本按钮「企鹅提词板」、屏幕上的 🐧 悬浮球，或按 Alt+P，打开面板',
   '2. 点面板里的条目 → 内容进入输入框，光标停在预设位置 → 接着打字',
-  '   面板打开时也可以用 ↑↓ 选条目、Enter 注入、Esc 关闭。',
+  '   面板打开且焦点在面板内时，也可以用 ↑↓ 选条目、Enter 注入；Esc 关闭弹窗或面板。',
   '',
   '【条目是什么】',
   '每个条目三段：',
@@ -141,21 +232,44 @@ const scriptJson = {
 const loaderInfo = [
   LOADER_NAME,
   '',
-  '这是一个加载器：脚本内容只有一行，每次打开酒馆时从 CDN 加载最新发布版的完整代码。',
-  '以后更新不用重新导入，刷新酒馆即可（CDN 有缓存，新版本发布后可能要等一会儿才生效）。',
+  '这是一个加载器：每次打开酒馆时从 CDN 加载完整代码，更新不用重新导入，刷新酒馆即可。',
+  '加载地址不带 tag/版本号，实际取到哪一版由 CDN 的解析与缓存决定，不保证是最新版；',
+  '新版本发布后可能一段时间仍加载到缓存的旧版。想让版本固定不变，请改用固定版',
+  '（企鹅提词板-v版本号.json）。',
   '',
-  `加载地址：${CDN_BASE}/${CDN_FILE}`,
+  `加载地址：${LOADER_URL}`,
   '',
-  '需要联网。想让版本固定不变，请改用固定版的导入文件（企鹅提词板-v版本号.json）。',
-  '两个版本别同时启用。功能说明与固定版相同。',
+  '需要联网。加载失败时会在酒馆里弹出错误提示并在控制台记录原因，面板不会出现；',
+  '这时请检查网络后刷新，或改用固定版。两个版本别同时启用。功能说明与固定版相同。',
 ].join('\n');
+
+// 加载失败降级：动态 import 的 catch 里记控制台 + 弹 toastr（取不到就只记日志），
+// 不让失败静默到用户只看到「按钮没了」。
+const loaderContent = [
+  `import('${LOADER_URL}').catch((e) => {`,
+  `  console.error('[企鹅提词板] 自动更新版加载失败，请检查网络后刷新，或改用固定版', e);`,
+  '  try {',
+  '    const host = window.parent && window.parent !== window ? window.parent : window;',
+  '    const t = host.toastr || globalThis.toastr;',
+  `    if (t && typeof t.error === 'function') t.error('企鹅提词板自动更新版加载失败：请检查网络后刷新，或改用固定版');`,
+  '  } catch (_) { /* 提示失败不影响控制台日志 */ }',
+  '});',
+  '',
+].join('\n');
+
+// loader 自身也做语法校验（动态 import 表达式可被 vm.Script 解析）
+try {
+  new vm.Script(loaderContent, { filename: '企鹅提词板-自动更新.loader.js' });
+} catch (e) {
+  fail(`自动更新加载器语法错误：${e.message}`);
+}
 
 const loaderJson = {
   type: 'script',
   enabled: true,
   name: LOADER_NAME,
-  id: idRecord.loaderId,
-  content: `import '${CDN_BASE}/${CDN_FILE}'`,
+  id: loaderId,
+  content: loaderContent,
   info: loaderInfo,
   button: {
     enabled: true,
@@ -165,17 +279,72 @@ const loaderJson = {
   export_with: { data: true, button: true },
 };
 
-fs.mkdirSync(DIST, { recursive: true });
+/**
+ * 原子写：先写同目录临时文件再 rename 覆盖，写一半失败不会留下残缺产物。
+ * 失败时清掉临时文件并报中文错误。
+ */
+function writeAtomic(file, content, label) {
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+  );
+  try {
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* 临时文件可能还没建出来 */ }
+    fail(`写入${label}失败（${path.relative(ROOT, file)}）：${e.message}`);
+  }
+}
+
+try {
+  fs.mkdirSync(DIST, { recursive: true });
+} catch (e) {
+  fail(`创建 dist 目录失败：${e.message}`);
+}
 const jsonPath = path.join(DIST, `企鹅提词板-v${version}.json`);
 const jsPath = path.join(DIST, `企鹅提词板-v${version}.full.js`);
 const loaderPath = path.join(DIST, '企鹅提词板-自动更新.json');
+const outputs = new Set([jsonPath, jsPath, loaderPath].map((p) => path.basename(p)));
 
-fs.writeFileSync(jsonPath, JSON.stringify(scriptJson, null, 2), 'utf8');
-fs.writeFileSync(jsPath, source, 'utf8');
-fs.writeFileSync(loaderPath, JSON.stringify(loaderJson, null, 2), 'utf8');
+// 清理旧版本产物（只删本项目的版本化产物与残留临时文件，不动 dist 里其他文件）
+let distEntries;
+try {
+  distEntries = fs.readdirSync(DIST);
+} catch (e) {
+  fail(`读取 dist 目录失败：${e.message}`);
+}
+for (const name of distEntries) {
+  const isOldVersioned = /^企鹅提词板-v.+\.(?:json|full\.js)$/.test(name) && !outputs.has(name);
+  const isStaleTmp = /^\..+\.tmp-\d+-[0-9a-f]+$/.test(name);
+  if (!isOldVersioned && !isStaleTmp) continue;
+  try {
+    fs.unlinkSync(path.join(DIST, name));
+    console.log(`已清理旧产物：dist/${name}`);
+  } catch (e) {
+    fail(`清理旧产物 dist/${name} 失败：${e.message}`);
+  }
+}
+
+writeAtomic(jsonPath, `${JSON.stringify(scriptJson, null, 2)}\n`, '固定版 JSON');
+writeAtomic(jsPath, source, '完整 JS');
+writeAtomic(loaderPath, `${JSON.stringify(loaderJson, null, 2)}\n`, '自动更新版 JSON');
+if (idRecordChanged) {
+  writeAtomic(
+    ID_FILE,
+    `${JSON.stringify({ name: scriptName, id: scriptId, loaderId }, null, 2)}\n`,
+    '.script-id',
+  );
+}
 
 const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
 console.log(`已构建 v${version}`);
-console.log(`  ${path.relative(ROOT, jsonPath)}  ${kb(fs.statSync(jsonPath).size)}`);
-console.log(`  ${path.relative(ROOT, jsPath)}  ${kb(fs.statSync(jsPath).size)}`);
-console.log(`  ${path.relative(ROOT, loaderPath)}  ${kb(fs.statSync(loaderPath).size)}`);
+for (const file of [jsonPath, jsPath, loaderPath]) {
+  let size;
+  try {
+    size = fs.statSync(file).size;
+  } catch (e) {
+    fail(`读取构建产物大小失败（${path.relative(ROOT, file)}）：${e.message}`);
+  }
+  console.log(`  ${path.relative(ROOT, file)}  ${kb(size)}`);
+}
