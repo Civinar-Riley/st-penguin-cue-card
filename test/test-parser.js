@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, esc, clamp, LIBRARY };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -76,8 +76,8 @@ check('标记: null 输入', F.parseContent(null), { text: '', cursor: 0 });
 /* ---------- buildInjectedValue ---------- */
 check('追加: 空输入框', F.buildInjectedValue('', 0, 0, '徐渭：“”', 4, 'append'), { value: '徐渭：“”', cursor: 4 });
 check('追加: 非空输入框换行', F.buildInjectedValue('沈砚：“”', 5, 5, '徐渭：“”', 4, 'append'), { value: '沈砚：“”\n徐渭：“”', cursor: 10 });
-check('追加: 清理末尾空白', F.buildInjectedValue('沈砚：“”   \n', 10, 10, '徐渭：“”', 4, 'append'), { value: '沈砚：“”\n徐渭：“”', cursor: 10 });
-check('追加: 只有空白视为空', F.buildInjectedValue('   ', 3, 3, '徐渭：“”', 4, 'append'), { value: '徐渭：“”', cursor: 4 });
+check('追加: 尾随换行序列归一', F.buildInjectedValue('沈砚：“”   \n', 10, 10, '徐渭：“”', 4, 'append'), { value: '沈砚：“”\n徐渭：“”', cursor: 10 });
+// v1.4.2：append 不吞尾空白，纯空白草稿保留（见下方回归）
 check('替换: 覆盖全部', F.buildInjectedValue('旧内容很长', 3, 5, '新', 1, 'replace'), { value: '新', cursor: 1 });
 check('插入: 光标处', F.buildInjectedValue('前后', 1, 1, '中间', 2, 'cursor'), { value: '前中间后', cursor: 3 });
 check('插入: 替换选区', F.buildInjectedValue('前XX后', 1, 3, '中间', 2, 'cursor'), { value: '前中间后', cursor: 3 });
@@ -91,13 +91,15 @@ check('分隔符: 不传参数默认换行', F.buildInjectedValue('a', 1, 1, 'b'
 check('分隔符: 空格', F.buildInjectedValue('a', 1, 1, 'b', 1, 'append', ' '), { value: 'a b', cursor: 3 });
 check('分隔符: 不分隔', F.buildInjectedValue('a', 1, 1, 'b', 1, 'append', ''), { value: 'ab', cursor: 2 });
 check('分隔符: 空输入框时不加分隔符', F.buildInjectedValue('', 0, 0, 'b', 1, 'append', '\n'), { value: 'b', cursor: 1 });
-check('分隔符: 只有空白时不加', F.buildInjectedValue('   ', 3, 3, 'b', 1, 'append', '\n'), { value: 'b', cursor: 1 });
+// v1.4.2：同上，纯空白 + newline 保留空白再换行
 check('分隔符: 不影响替换模式', F.buildInjectedValue('a', 0, 1, 'b', 1, 'replace', '\n'), { value: 'b', cursor: 1 });
 check('分隔符: 不影响插入模式', F.buildInjectedValue('ab', 1, 1, 'X', 1, 'cursor', '\n'), { value: 'aXb', cursor: 2 });
 
 /* ---------- 预设库数据自检 ---------- */
 {
-  check('预设库: 非空', F.LIBRARY.length > 0, true);
+  check('预设库: 总数精确为 18', F.LIBRARY.length, 18);
+  check('预设库: 角色扮演 5 个', F.LIBRARY.filter((i) => i.group === '角色扮演').length, 5);
+  check('预设库: Markdown 格式 13 个', F.LIBRARY.filter((i) => i.group === 'Markdown 格式').length, 13);
   const titles = F.LIBRARY.map((i) => i.title);
   check('预设库: 标题不重复', new Set(titles).size, titles.length);
   const badParse = F.LIBRARY.filter((i) => {
@@ -391,11 +393,6 @@ const pronounScan = F.scanChatForNpcs([
 ], { excludeNames: ['林澈'], dictionary: [] });
 check('聊天扫描: 他说不进候选', pronounScan.map((c) => c.name), []);
 
-/* ---------- esc ---------- */
-check('转义: 尖括号', F.esc('<script>'), '&lt;script&gt;');
-check('转义: 引号', F.esc('a"b\'c'), 'a&quot;b&#39;c');
-check('转义: &', F.esc('a&b'), 'a&amp;b');
-check('转义: null', F.esc(null), '');
 
 /* ---------- clamp ---------- */
 check('夹取: 正常', F.clamp(5, 0, 10), 5);
@@ -514,11 +511,281 @@ check('备份: settings 是数组时拒绝', F.parseBackupPayload({ __企鹅提�
 check('备份: 导入记录是数组时按缺失处理',
   F.parseBackupPayload({ __企鹅提词板备份__: true, global: [], importedWorldbookEntries: { global: [], card: {} } }).importedWorldbookEntries.global, null);
 
+/* ---------- v1.4.2 第一批：版本/注入纯逻辑 ---------- */
+check('版本: 剥 v 前缀', F.compareVersion('v1.18.0', '1.18.0'), 0);
+check('版本: 预发布小于正式', F.compareVersion('1.18.0-beta', '1.18.0'), -1);
+check('版本: 正式大于预发布', F.compareVersion('1.18.0', '1.18.0-beta'), 1);
+check('版本: 预发布序号', F.compareVersion('1.18.0-beta.2', '1.18.0-beta.10'), -1);
+// append 不吞尾空白（v1.4.2 行为变更，旧预期「只有空白视为空」作废）
+check('追加: 纯空白保留并换行', F.buildInjectedValue('   ', 3, 3, 'b', 1, 'append', '\n'), { value: '   \nb', cursor: 5 });
+check('追加: none 原样接尾空白', F.buildInjectedValue('a  ', 3, 3, 'b', 1, 'append', ''), { value: 'a  b', cursor: 4 });
+check('追加: space 已有尾空白不补', F.buildInjectedValue('a ', 2, 2, 'b', 1, 'append', ' '), { value: 'a b', cursor: 3 });
+check('追加: space 无尾空白补一格', F.buildInjectedValue('a', 1, 1, 'b', 1, 'append', ' '), { value: 'a b', cursor: 3 });
+check('追加: newline 归一尾随换行序列', F.buildInjectedValue('a\n\n\n', 4, 4, 'b', 1, 'append', '\n'), { value: 'a\nb', cursor: 3 });
+check('追加: newline 保留非换行尾空白', F.buildInjectedValue('a   ', 4, 4, 'b', 1, 'append', '\n'), { value: 'a   \nb', cursor: 6 });
+check('注入拼装: 光标夹到片段内', F.buildInjectedValue('abcd', 2, 2, 'XY', -5, 'cursor'), { value: 'abXYcd', cursor: 2 });
+check('注入拼装: 选区取整', F.buildInjectedValue('abcd', 1.9, 2.9, 'X', 1, 'cursor'), { value: 'aXcd', cursor: 2 });
+check('注入拼装: NaN 选区按末尾', F.buildInjectedValue('abc', NaN, NaN, 'X', 1, 'cursor'), { value: 'abcX', cursor: 4 });
+check('注入拼装: NaN 光标按片段末尾', F.buildInjectedValue('a', 1, 1, 'bc', NaN, 'append', ''), { value: 'abc', cursor: 3 });
+check('标记: CRLF 归一', F.parseContent('甲\r\n乙|丙'), { text: '甲\n乙丙', cursor: 3 });
+check('标记: CR 归一', F.parseContent('甲\r乙|'), { text: '甲\n乙', cursor: 3 });
+check('占位符: 转义注入字面量', F.expandPlaceholders('\\{{char}}：“”', 12, { char: '徐渭' }).text, '{{char}}：“”');
+check('占位符: 转义不记 missing', F.expandPlaceholders('\\{{user}}', 9, {}).missing, []);
+check('默认内容: 标题占位符转义', F.defaultContent('{{char}}'), '\\{{char}}：“|”');
+check('默认内容: 转义后注入字面量',
+  F.expandPlaceholders(F.parseContent(F.defaultContent('{{user}}')).text, 99, { user: '阿宁' }).text,
+  '{{user}}：“”');
+
+/* ---------- v1.4.2：settings/source 白名单与危险键 ---------- */
+{
+  const s = F.sanitizeSettings({
+    injectMode: 'cursor', autoCloseAfterInject: 'false', aiNpcExtract: 'true',
+    unknownKey: 1, __proto__: { polluted: true }, lastBackupAt: 1e20,
+    ballPosition: { x: 1, y: 2, z: 3 }, backupFileName: '../evil.json',
+  });
+  check('设置: 未知键不保留', 'unknownKey' in s, false);
+  check('设置: 字符串 false 不算布尔', s.autoCloseAfterInject, true);
+  check('设置: 字符串 true 不开启 AI', s.aiNpcExtract, false);
+  check('设置: 原型不被 __proto__ 污染', !('polluted' in s) && Object.getPrototypeOf(s) !== null, true);
+  check('设置: lastBackupAt 上限', s.lastBackupAt, 0);
+  check('设置: 位置只留 xy', s.ballPosition, { x: 1, y: 2 });
+  check('设置: 危险备份名拒绝', s.backupFileName, '');
+  check('设置: 合法枚举保留', s.injectMode, 'cursor');
+}
+{
+  const e = F.normalizeEntry({
+    title: '甲', createdAt: 1e20, updatedAt: -5, group: '组'.repeat(28) + '🐧🐧🐧',
+    source: { type: 'worldbook', worldbook: '书', entryName: '甲', evil: 1, npcSources: ['chat', 'hack'] },
+  });
+  check('条目: createdAt 上限回退', e.createdAt <= Date.now() + 1000, true);
+  check('条目: source 白名单', e.source, { type: 'worldbook', worldbook: '书', entryName: '甲', npcSources: ['chat'] });
+  check('条目: 分组截断不切代理对', e.group.endsWith('🐧') && !/[\ud800-\udbff]$/.test(e.group), true);
+  const src = { type: 'npc', npcSources: ['ai'] };
+  const e2 = F.normalizeEntry({ source: src });
+  src.npcSources.push('chat');
+  check('条目: source 深拷贝', e2.source.npcSources, ['ai']);
+}
+{
+  const imp = F.sanitizeImportedWorldbookEntries(JSON.parse(
+    '{"__proto__":["甲"],"constructor":["乙"],"toString":"bad","江湖书":["徐渭",123,"徐渭"]}'));
+  check('导入记录: __proto__ 世界书名安全', imp['__proto__'], ['甲']);
+  check('导入记录: constructor 安全', imp.constructor, ['乙']);
+  check('导入记录: 非字符串数组丢弃', 'toString' in imp, false);
+  check('导入记录: 值过滤去重', imp['江湖书'], ['徐渭']);
+  check('导入记录: 不污染原型', ({}).polluted, undefined);
+  const store = { importedWorldbookEntries: {} };
+  F.addImportedWorldbookEntry(store, '__proto__', '丙');
+  check('导入记录: 写入危险键', store.importedWorldbookEntries['__proto__'], ['丙']);
+  check('备份名: 合法', F.validBackupFileName('penguin-cue-card-backup.json'), true);
+  check('备份名: 路径拒绝', F.validBackupFileName('../x.json'), false);
+  check('备份名: 只认本脚本命名', [F.isOwnBackupFileName('penguin-cue-card-backup-1.json'),
+    F.isOwnBackupFileName('other.json')], [true, false]);
+}
+{
+  const entries = [{ id: 'a', title: '甲' }, { id: 'a', title: '乙' }, { id: 'b', title: '丙' }];
+  F.dedupeEntryIds(entries);
+  check('去重 id: 后出现重新生成', entries[0].id === 'a' && entries[1].id !== 'a' && entries[2].id === 'b', true);
+  const parsed = F.parseImportPayload({
+    global: [], card: 'bad', settings: {}, importedWorldbookEntries: {}, mystery: 1,
+  });
+  check('导入解析: 忽略池警告', parsed.warnings.some((w) => w.includes('card')), true);
+  check('导入解析: 忽略字段警告', parsed.warnings.some((w) => w.includes('settings')), true);
+  check('导入解析: 未知字段警告', parsed.warnings.some((w) => w.includes('mystery')), true);
+}
+
+/* ---------- v1.4.2：NPC 扫描 ---------- */
+check('NPC名: 粗体加括号注释', F.normalizeNpcName('**徐渭**（剑客）'), '徐渭');
+check('NPC名: 括号注释加敬称', F.normalizeNpcName('徐渭（剑客）大人'), '徐渭');
+check('NPC名: 分类括号段删除', F.normalizeNpcName('【NPC】徐渭'), '徐渭');
+check('NPC名: 职业在外取括号内', F.normalizeNpcName('【徐渭】剑客'), '徐渭');
+check('NPC判定: 状态字段大小写不敏感', [F.isLikelyPersonName('npc', true),
+  F.isLikelyPersonName('Age', false), F.isLikelyPersonName('Hp', false),
+  F.isLikelyPersonName('Narrator', true), F.isLikelyPersonName('叙述者', true)], [false, false, false, false, false]);
+check('NPC判定: 人名加字段后缀拒绝', F.isLikelyPersonName('徐渭好感度', false), false);
+check('NPC判定: 攻击力不是人名', F.isLikelyPersonName('攻击力', false), false);
+check('台词: 英文空格名', F.extractSpeakerNames('Mary Jane Watson: "Hi."').map((x) => x.name), ['Mary Jane Watson']);
+check('台词: 撇号名', F.extractSpeakerNames('O\'Brien: "Hi."').map((x) => x.name), ['O\'Brien']);
+check('台词: 无冒号引号式', F.extractSpeakerNames('徐渭「走吧。」').map((x) => x.name), ['徐渭']);
+check('台词: 无冒号弱标签计数', F.extractSpeakerNames('徐渭「走吧。」')[0].weakCount, 1);
+check('台词: 内联方括号与分号', F.extractSpeakerNames('徐渭：“走。”；【沈砚】等等。').map((x) => x.name), ['徐渭', '沈砚']);
+check('台词: 分号后说话人', F.extractSpeakerNames('徐渭：“走。”；沈砚：“等等。”').map((x) => x.name), ['徐渭', '沈砚']);
+check('台词: 同行计数不重复', F.extractSpeakerNames('徐渭：“走。”沈砚：“等。”徐渭：“快。”')
+  .find((x) => x.name === '徐渭').count, 2);
+check('台词: 叙事动作名规整', F.extractSpeakerNames('徐渭转头笑着说道：“好。”').map((x) => x.name), ['徐渭']);
+check('台词: 与此同时规整', F.extractSpeakerNames('与此同时，徐渭说道：“好。”').map((x) => x.name), ['徐渭']);
+check('台词: 看着他人规整主语', F.extractSpeakerNames('徐渭看着沈砚说道：“好。”').map((x) => x.name), ['徐渭']);
+check('台词: 纯叙事不误报', F.extractSpeakerNames('片刻之后，话音刚落。').length, 0);
+check('台词: 状态栏英文不误报', F.extractSpeakerNames('Age: 20\nName: Alice\nLevel: 5\nHp: 100').length, 0);
+check('台词: HTML 已知标签剥离不吞台词',
+  F.extractSpeakerNames('<div class="x">徐渭：“走。”</div>').map((x) => x.name), ['徐渭']);
+check('台词: 尖括号台词保留', F.extractSpeakerNames('徐渭：“<走>”').map((x) => x.name), ['徐渭']);
+{
+  const weakOnce = F.scanChatForNpcs([
+    { message_id: 1, name: '旁白', role: 'assistant', message: '徐渭说道：“好。”' },
+  ], {});
+  check('聊天扫描: 弱标签单次降分', weakOnce[0].score, 3);
+  const weakTwice = F.scanChatForNpcs([
+    { message_id: 1, name: '旁白', role: 'assistant', message: '徐渭说道：“好。”' },
+    { message_id: 2, name: '旁白', role: 'assistant', message: '徐渭说道：“走。”' },
+  ], {});
+  check('聊天扫描: 弱标签重复达标', weakTwice[0].score, 4);
+  const latin = F.scanChatForNpcs([
+    { message_id: 1, name: '旁白', role: 'assistant', message: 'Always remember this.' },
+  ], { dictionary: [{ name: 'Al', aliases: [] }] });
+  check('聊天扫描: 拉丁词边界', latin.length, 0);
+  const common = F.scanChatForNpcs([
+    { message_id: 1, name: '旁白', role: 'assistant', message: '祝你平安幸福。' },
+  ], { dictionary: [{ name: '平安', aliases: [] }] });
+  check('聊天扫描: 常见词名提及不计', common.length, 0);
+  const aliasSpeaker = F.scanChatForNpcs([
+    { message_id: 1, name: '旁白', role: 'assistant', message: '【掌柜】客官请。老周也在。' },
+  ], { dictionary: [{ name: '老周', aliases: ['掌柜'] }] });
+  check('聊天扫描: 别名说话人不重复提及',
+    aliasSpeaker.find((c) => c.name === '老周') === undefined
+      && aliasSpeaker.find((c) => c.name === '掌柜').count === 1, true);
+}
+{
+  const wb = F.worldbookNpcCandidates([
+    { name: '老周', content: '老周是云来客栈的掌柜。年龄：五十。性格：圆滑。', enabled: true, strategy: { keys: ['老周', '掌柜', '周掌柜', '老周头', '周伯', '阿周'] } },
+    { name: '徐渭', content: '徐渭是青云宗弟子，位于青云城。性格：孤僻。外貌：清瘦。', enabled: true, strategy: { keys: ['徐渭'], keys_secondary: { keys: ['渭哥'] } } },
+    { name: '沈砚/柳娘', content: '性格：各异。', enabled: true, strategy: { keys: ['沈砚', '柳娘'] } },
+  ], '江湖书');
+  check('世界书: 触发词多于4仍给分', wb.find((c) => c.name === '老周').score >= 4, true);
+  check('世界书: 人物隶属不重扣', wb.find((c) => c.name === '徐渭').score >= 4, true);
+  check('世界书: keys_secondary 弱别名', wb.find((c) => c.name === '徐渭').aliases.includes('渭哥'), true);
+  check('世界书: 双人条目拆分', wb.filter((c) => ['沈砚', '柳娘'].includes(c.name)).length, 2);
+  const aliasDedupe = F.worldbookNpcCandidates([
+    { name: '徐渭', content: '性格：孤僻。', enabled: true, strategy: { keys: ['徐渭', '渭哥哥', '渭哥', '渭哥', '渭'] } },
+  ], '书');
+  check('世界书: 别名去重优先短称呼', aliasDedupe[0].aliases[0], '渭');
+  check('世界书: 单字别名保留', aliasDedupe[0].aliases.includes('渭'), true);
+}
+{
+  const shared = F.mergeNpcCandidates([
+    { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'], worldbook: '甲书', entryName: '老周' },
+    { name: '老李', aliases: ['掌柜'], score: 5, sources: ['worldbook'], worldbook: '乙书', entryName: '老李' },
+    { name: '掌柜', aliases: [], score: 4, count: 1, sources: ['chat'] },
+  ], {});
+  check('合并: 共享别名不合并两人', shared.candidates.length, 3);
+  const sharedExclude = F.mergeNpcCandidates([
+    { name: '老周', aliases: ['掌柜'], score: 5, sources: ['worldbook'], worldbook: '甲书', entryName: '老周' },
+    { name: '老李', aliases: ['掌柜'], score: 5, sources: ['worldbook'], worldbook: '乙书', entryName: '老李' },
+  ], { existingTitles: ['老周'] });
+  check('合并: 共享别名不连带排除', sharedExclude.candidates.map((c) => c.name), ['老李']);
+  const aiKeep = F.mergeNpcCandidates([
+    { name: '徐渭', aliases: ['渭哥'], score: 6, sources: ['worldbook'], worldbookEntries: [{ worldbook: '江湖书', entryName: 'NPC-徐渭' }] },
+    { name: '渭哥', aliases: [], score: 2, sources: ['ai'] },
+  ], {});
+  check('合并: AI二次合并保留世界书出处', aiKeep.candidates[0].worldbookEntries,
+    [{ worldbook: '江湖书', entryName: 'NPC-徐渭' }]);
+  check('合并: 显示名按可信度', aiKeep.candidates[0].name, '徐渭');
+  const enabledAny = F.mergeNpcCandidates([
+    { name: '杜衡', aliases: [], score: 5, enabled: false, sources: ['worldbook'], worldbook: '书', entryName: '杜衡' },
+    { name: '杜衡', aliases: [], score: 4, enabled: true, sources: ['chat'], count: 1 },
+  ], {});
+  check('合并: 任一启用即启用', enabledAny.candidates[0].enabled, true);
+  const titleSeq = F.mergeNpcCandidates([
+    { name: '徐渭', aliases: [], score: 5, sources: ['chat'] },
+  ], { existingTitles: ['徐渭 2'] });
+  check('合并: 已有标题剥序号排除', titleSeq.candidates.length, 0);
+  const caseFold = F.mergeNpcCandidates([
+    { name: 'Alice', aliases: [], score: 5, sources: ['worldbook'], worldbook: '书', entryName: 'Alice' },
+    { name: 'alice', aliases: [], score: 4, sources: ['chat'], count: 1 },
+  ], {});
+  check('合并: 拉丁 case-fold', caseFold.candidates.length, 1);
+  check('合并: 显示名保留原文', caseFold.candidates[0].name, 'Alice');
+  const greetingCount = F.mergeNpcCandidates([
+    { name: '沈砚', aliases: [], score: 3, count: 1, firstMessageId: 0, sources: ['greeting'] },
+    { name: '沈砚', aliases: [], score: 5, count: 2, firstMessageId: 0, sources: ['chat'] },
+  ], {});
+  check('合并: 开场白与第0楼不叠加计数', greetingCount.candidates[0].count, 2);
+  const many = F.mergeNpcCandidates(
+    Array.from({ length: 510 }, (_, i) => ({ name: `人物${i}号`, aliases: [], score: 1, sources: ['chat'] })), {});
+  check('合并: 候选上限500', [many.candidates.length, many.truncatedCount], [500, 10]);
+}
+{
+  // HTML 清理性能探针：80k 字符不应 O(n²)
+  const probe = '<' + 'a'.repeat(80000);
+  const t0 = Date.now();
+  F.extractSpeakerNames(probe);
+  check('台词: HTML清理不卡死', Date.now() - t0 < 1000, true);
+}
+
+/* ---------- v1.4.3 第一批：数据安全与解析 ---------- */
+{
+  const t0 = Date.now();
+  const longLatin = F.extractSpeakerNames('word '.repeat(500));
+  check('v143英文长行: 不误报', longLatin.length, 0);
+  check('v143英文长行: 500词不回溯卡死', Date.now() - t0 < 500, true);
+  check('v143台词: 带重音拉丁名', F.extractSpeakerNames('José García: "Hola."').map((x) => x.name), ['José García']);
+  check('v143台词: 五词英文名', F.extractSpeakerNames('Mary Jane Watson Parker Smith: "Hi."').map((x) => x.name),
+    ['Mary Jane Watson Parker Smith']);
+}
+check('v143名字: 剥 bidi 与控制符', F.normalizeNpcName('徐\u202e渭\u0007'), '徐渭');
+check('v143名字: 剥零宽与 BOM', F.normalizeNpcName('\ufeff徐\u200b渭\u2060'), '徐渭');
+check('v143名字: 保留 ZWNJ', F.normalizeNpcName('می\u200cخواهم'), 'می\u200cخواهم');
+check('v143名字: 保留 ZWJ', F.normalizeNpcName('a\u200db'), 'a\u200db');
+check('v143名字: 内部空白折叠', F.normalizeNpcName('Mary   Jane'), 'Mary Jane');
+check('v143比较键: 空白折叠与 case-fold', F.npcCompareKey('  Mary   JANE '), 'mary jane');
+check('v143判定: 纯标点拒绝', F.isLikelyPersonName('!!!', true), false);
+check('v143判定: 纯 emoji 拒绝', F.isLikelyPersonName('🐧🐧', true), false);
+check('v143判定: 阿拉伯多词名', F.isLikelyPersonName('محمد بن سلمان', false), true);
+check('v143判定: 希伯来多词名', F.isLikelyPersonName('דוד כהן', false), true);
+check('v143判定: 带重音拉丁多词名', F.isLikelyPersonName('José García', false), true);
+check('v143判定: 波兰名', F.isLikelyPersonName('Łukasz Żółwik', false), true);
+check('v143判定: 英文叙事句拒绝', F.isLikelyPersonName('the man said', false), false);
+check('v143判定: 汉字多词叙事拒绝', F.isLikelyPersonName('他 转头 看向 窗外', false), false);
+check('v143判定: 状态字段仍拒绝', F.isLikelyPersonName('徐渭好感度', false), false);
+{
+  const e = F.normalizeEntry({ title: '徐\u202e渭', desc: 'a\u0001b', content: '甲\n乙\t丙\u202e丁\u0007' });
+  check('v143条目: 标题剥 bidi', e.title, '徐渭');
+  check('v143条目: 描述剥控制符', e.desc, 'ab');
+  check('v143条目: 内容保留换行制表剥其余', e.content, '甲\n乙\t丙丁');
+  check('v143条目: 纯零宽标题视为空', F.normalizeEntry({ title: '\u200b\u2060\ufeff' }).title, '');
+}
+check('v143AI: 解释里 [2] 不抢结果', F.parseAiNpcNames('共[2]人，结果：["徐渭","沈砚"]'), ['徐渭', '沈砚']);
+check('v143AI: 思考段假名不优先', F.parseAiNpcNames('思考：["甲某","乙某"]\n最终：["徐渭","沈砚"]'), ['徐渭', '沈砚']);
+check('v143AI: 对象数组不取 aliases', F.parseAiNpcNames('[{"name":"徐渭","aliases":["渭哥"]},{"title":"沈砚","aliases":["阿砚"]}]'), ['徐渭', '沈砚']);
+check('v143AI: 嵌套数组', F.parseAiNpcNames('[["徐渭"],["沈砚"]]'), ['徐渭', '沈砚']);
+check('v143AI: 字符串内括号不截断', F.parseAiNpcNames('["徐]渭","沈砚"]'), ['沈砚']);
+check('v143AI: 去重走比较键', F.parseAiNpcNames('["Alice","alice","ALICE"]'), ['Alice']);
+{
+  const t0 = Date.now();
+  check('v143AI: 左括号洪水快速返回', F.parseAiNpcNames('['.repeat(100000)), []);
+  check('v143AI: 左括号洪水不卡死', Date.now() - t0 < 500, true);
+}
+check('v143光标: 组合符中间吸附', F.parseContent('e|\u0301x').cursor, 2);
+check('v143光标: ZWJ 中间吸附', F.snapGraphemeBoundary('👩\u200d💻x', 3) >= 5, true);
+check('v143光标: 选区起点向后吸附', F.snapGraphemeBoundaryBack('e\u0301x', 1), 0);
+check('v143搜索键: 全角折叠', F.searchKey('Ａｌｉｃｅ'), 'alice');
+check('v143搜索: 全角关键词命中', F.filterEntries([{ title: 'Alice', desc: '', group: '' }], 'ＡＬＩ').length, 1);
+check('v143去重键: case-fold 冲突', F.uniqueTitle('alice', ['Alice']), 'alice 2');
+check('v143分组: 比较键归一', F.entryGroups([{ group: 'NPC' }, { group: 'npc ' }, { group: '预设' }]), ['预设', 'NPC']);
+
 /* ---------- 汇总 ---------- */
+/* ---------- v1.4.3 第三批：性能与上限 ---------- */
+{
+  const allocate = F.createTitleAllocator(['徐渭', '徐渭 2']);
+  check('v143分配器: 同名递增', [allocate('徐渭'), allocate('徐渭'), allocate('新名')], ['徐渭 3', '徐渭 4', '新名']);
+  const t0 = Date.now();
+  const alloc2 = F.createTitleAllocator([]);
+  let last = '';
+  for (let i = 0; i < 5000; i++) last = alloc2('同名');
+  check('v143分配器: 5000 同名毫秒级', [last, Date.now() - t0 < 500], ['同名 5000', true]);
+  check('v143上限: 常量', [F.LIMITS.importEntries, F.LIMITS.pasteNames, F.LIMITS.entryTitle], [20000, 5000, 200]);
+  const big = '条目内容'.repeat(2000);
+  const b64 = F.utf8ToBase64(JSON.stringify({ entries: [{ title: '甲', content: big }] }));
+  check('v143备份: 紧凑 JSON 可往返', JSON.parse(Buffer.from(b64, 'base64').toString('utf8')).entries[0].content, big);
+  check('v143备份: 落单代理变替换符', Buffer.from(F.utf8ToBase64('a\ud800b'), 'base64').toString('utf8'), 'a\ufffdb');
+  const san = F.sanitizeImportedWorldbookEntries({ 书: ['徐渭', '徐\u200b渭', '沈砚'] });
+  check('v143世界书已导入: 比较键去重保首个', san, { 书: ['徐渭', '沈砚'] });
+}
+
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
 if (fail) {
   console.log('\n失败详情：');
-  for (const f of failures) console.log(`  ✗ ${f}`);
+  for (const f of failures) 
+console.log(`  ✗ ${f}`);
   process.exit(1);
 }
 console.log('全部通过 ✓');

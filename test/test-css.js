@@ -169,6 +169,41 @@ check(
   true,
 );
 
+/* ---------- 检查 6：v1.4.2 UI 修复的静态形态 ---------- */
+
+check('CSS: 面板/弹窗用 dvh 兜底移动端地址栏', (css.match(/dvh/g) || []).length >= 2, true);
+check('CSS: 隐藏的条目操作不可点击', /\.rpt-item-actions \{[^}]*pointer-events: none/.test(css), true);
+check('CSS: 触屏设备条目操作常显', /@media \(hover: none\)[\s\S]*?\.rpt-item-actions \{ opacity: 1; pointer-events: auto; \}/.test(css), true);
+check('CSS: 悬浮球层级低于弹窗遮罩', (() => {
+  const ball = css.match(/#rpt-ball \{[^}]*z-index: (\d+)/);
+  const mask = css.match(/\.rpt-modal-mask \{[^}]*z-index: (\d+)/);
+  return !!ball && !!mask && Number(ball[1]) < Number(mask[1]);
+})(), true);
+check('CSS: 弹窗操作行 sticky', /\.rpt-modal \.rpt-actions \{[\s\S]*?position: sticky/.test(css), true);
+check('CSS: 窄屏输入框 16px 防 iOS 缩放', /@media \(max-width: 430px\)[\s\S]*?font-size: 16px/.test(css), true);
+check('CSS: 面板头 touch-action none 防拖动滚动', /\.rpt-head \{[\s\S]*?touch-action: none/.test(css), true);
+check('CSS: chips 行限高滚动', /\.rpt-chips \{[\s\S]*?max-height: 76px; overflow-y: auto/.test(css), true);
+check('CSS: 悬浮球/入口有浅色主题', /#rpt-ball\.rpt-light, #rpt-entry\.rpt-light/.test(css), true);
+
+/* ---------- 检查 7：v1.4.3 兼容与死代码 ---------- */
+check('CSS: 无 rpt-flash 死类', css.includes('rpt-flash'), false);
+check('CSS: 无 rpt-split 死类', css.includes('rpt-split'), false);
+check('CSS: mask inset 有四边 fallback', /\.rpt-modal-mask \{[^}]*top: 0; left: 0; right: 0; bottom: 0; inset: 0;/.test(css), true);
+check('CSS: 面板 max-height 有非 min fallback', /max-height: 560px;[^}]*max-height: min\(560px/.test(css), true);
+check('CSS: 弹窗 width 有非 min fallback', /width: 94vw; max-width: 560px; width: min\(560px, 94vw\)/.test(css), true);
+check('CSS: chip 限宽省略', /\.rpt-chip \{[^}]*max-width: 180px; overflow: hidden; text-overflow: ellipsis;/.test(css), true);
+check('CSS: 标题 bidi isolate', /\.rpt-item-title \{[^}]*unicode-bidi: isolate;/.test(css), true);
+check('JS: 无可选链', /\?\./.test(jsCode), false);
+check('JS: 无命名捕获组', /\(\?<[A-Za-z]/.test(jsCode), false);
+check('JS: esc 死代码已删', /function esc\(/.test(jsCode), false);
+{
+  // el() style 字面量静态守卫：不含 }、每段声明有冒号（防拼错导致整段失效）
+  const styles = [...jsCode.matchAll(/style:\s*'([^']*)'/g)].map((m) => m[1]);
+  const bad = styles.filter((v) => v.includes('}') || v.split(';').filter(Boolean).some((d) => !d.includes(':')));
+  check('JS: el style 字面量合法', bad, []);
+  check('JS: el style 字面量有样本', styles.length > 3, true);
+}
+
 /* ---------- 汇总 ---------- */
 
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
