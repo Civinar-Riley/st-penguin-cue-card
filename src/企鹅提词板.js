@@ -13,6 +13,11 @@
  *   设置单独存全局变量（全局偏好，不分池）
  *
  * 入口：酒馆助手脚本按钮「企鹅提词板」+ 可拖动悬浮球（可在设置里关闭）
+ *       + 可选快捷键（默认 Alt+P，设置里可改/关）
+ *
+ * v1.4.0 新增：自动备份到酒馆 files（需酒馆助手 4.12+，缺失时降级）、
+ * 置顶/最近/频率排序、分组筛选、{{char}}/{{user}} 占位符展开、删除撤销、
+ * 可选的 AI 辅助 NPC 提取（默认关）。
  *
  * 版本要求：SillyTavern 1.18+ / 酒馆助手 4.x+
  */
@@ -21,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.3.4';
+  const SCRIPT_VERSION = '1.4.0';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -195,13 +200,16 @@
       content: typeof r.content === 'string' ? r.content : '',
       useCount: Number.isFinite(r.useCount) ? r.useCount : 0,
       lastUsedAt: Number.isFinite(r.lastUsedAt) ? r.lastUsedAt : 0,
+      // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组
+      pinned: r.pinned === true,
+      group: typeof r.group === 'string' ? r.group.trim() : '',
       createdAt: Number.isFinite(r.createdAt) ? r.createdAt : now,
       updatedAt: Number.isFinite(r.updatedAt) ? r.updatedAt : now,
       source: r.source && typeof r.source === 'object' ? r.source : null,
     };
   }
 
-  /** 按关键词过滤条目（标题 + 描述，忽略大小写） */
+  /** 按关键词过滤条目（标题 + 描述 + 分组，忽略大小写） */
   function filterEntries(entries, keyword) {
     const kw = String(keyword == null ? '' : keyword).trim().toLowerCase();
     const list = Array.isArray(entries) ? entries : [];
@@ -209,8 +217,222 @@
     return list.filter((e) => {
       const t = String(e && e.title ? e.title : '').toLowerCase();
       const d = String(e && e.desc ? e.desc : '').toLowerCase();
-      return t.includes(kw) || d.includes(kw);
+      const g = String(e && e.group ? e.group : '').toLowerCase();
+      return t.includes(kw) || d.includes(kw) || g.includes(kw);
     });
+  }
+
+  /**
+   * 条目排序：置顶永远在前；其余按模式排。
+   * mode: 'created' 添加顺序（原序）| 'recent' 最近使用 | 'frequent' 最常用。
+   * 同键时保持原序（稳定排序），不打乱用户已经习惯的位置。
+   */
+  function sortEntries(entries, mode) {
+    const list = (Array.isArray(entries) ? entries : []).map((e, i) => ({ e, i }));
+    list.sort((a, b) => {
+      const pa = a.e && a.e.pinned ? 0 : 1;
+      const pb = b.e && b.e.pinned ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      if (mode === 'recent') {
+        const d = ((b.e && b.e.lastUsedAt) || 0) - ((a.e && a.e.lastUsedAt) || 0);
+        if (d) return d;
+      } else if (mode === 'frequent') {
+        const d = ((b.e && b.e.useCount) || 0) - ((a.e && a.e.useCount) || 0);
+        if (d) return d;
+        const d2 = ((b.e && b.e.lastUsedAt) || 0) - ((a.e && a.e.lastUsedAt) || 0);
+        if (d2) return d2;
+      }
+      return a.i - b.i;
+    });
+    return list.map((x) => x.e);
+  }
+
+  /** 池子里出现过的分组名（去重、按拼音序），未分组不算一个分组 */
+  function entryGroups(entries) {
+    const seen = new Set();
+    for (const e of Array.isArray(entries) ? entries : []) {
+      const g = e && typeof e.group === 'string' ? e.group.trim() : '';
+      if (g) seen.add(g);
+    }
+    return [...seen].sort((a, b) => a.localeCompare(b, 'zh'));
+  }
+
+  /**
+   * 按分组筛选。groupFilter: null=全部，''=未分组，其余=指定分组名。
+   */
+  function filterByGroup(entries, groupFilter) {
+    const list = Array.isArray(entries) ? entries : [];
+    if (groupFilter == null) return list.slice();
+    return list.filter((e) => {
+      const g = e && typeof e.group === 'string' ? e.group.trim() : '';
+      return g === groupFilter;
+    });
+  }
+
+  /**
+   * 展开注入内容里的 {{char}} / {{user}} 占位符，并修正光标落点。
+   * names 里取不到（空/null）的占位符原样保留，并记进 missing 供调用方记日志。
+   * 光标落在占位符内部时，展开后停在替换文本末尾。
+   * @returns {{text: string, cursor: number, missing: string[]}}
+   */
+  function expandPlaceholders(text, cursor, names) {
+    const src = String(text == null ? '' : text);
+    const map = names || {};
+    const missing = [];
+    let out = '';
+    let cur = Number.isFinite(cursor) ? cursor : src.length;
+    let last = 0;
+    const re = /\{\{\s*(char|user)\s*\}\}/gi;
+    let m;
+    while ((m = re.exec(src))) {
+      const key = m[1].toLowerCase();
+      const value = typeof map[key] === 'string' && map[key] ? map[key] : null;
+      out += src.slice(last, m.index);
+      if (value == null) {
+        if (!missing.includes(key)) missing.push(key);
+        out += m[0];
+      } else {
+        if (cur > m.index && cur < m.index + m[0].length) {
+          // 光标在占位符内部：先记下「替换文本末尾」这个位置
+          cur = out.length + value.length;
+        } else if (cur >= m.index + m[0].length) {
+          cur += value.length - m[0].length;
+        }
+        out += value;
+      }
+      last = m.index + m[0].length;
+    }
+    out += src.slice(last);
+    if (cur < 0) cur = 0;
+    if (cur > out.length) cur = out.length;
+    return { text: out, cursor: cur, missing };
+  }
+
+  /**
+   * 解析 AI 辅助提取返回的名字列表。
+   * 模型被要求只返回 JSON 字符串数组，但实际可能带代码围栏或解释文字，
+   * 这里宽容提取：先找第一个 [...] 段尝试 JSON.parse，失败再退回逐行拆分。
+   * 结果统一过人名判定与去重，最多 50 个。
+   */
+  function parseAiNpcNames(text) {
+    const src = String(text == null ? '' : text);
+    let items = null;
+    const bracket = src.match(/\[[\s\S]*\]/);
+    if (bracket) {
+      try {
+        const parsed = JSON.parse(bracket[0]);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch (e) { /* 落到逐行拆分 */ }
+    }
+    if (!items) {
+      items = src.split(/[\n,，、;；]+/)
+        .map((s) => s.replace(/^[\s\-*•\d.、)）"“”'‘’「」【】]+|[\s"“”'‘’「」【】]+$/g, '').trim())
+        .filter(Boolean);
+    }
+    const out = [];
+    const seen = new Set();
+    for (const raw of items) {
+      if (typeof raw !== 'string') continue;
+      const name = normalizeNpcName(raw);
+      if (!name || seen.has(name)) continue;
+      if (!isLikelyPersonName(name, true)) continue;
+      seen.add(name);
+      out.push(name);
+      if (out.length >= 50) break;
+    }
+    return out;
+  }
+
+  /** 快捷键设置值与键盘事件是否匹配（组合键精确匹配，避免误触） */
+  function matchHotkey(event, setting) {
+    if (!event || !setting || setting === 'off') return false;
+    const key = String(event.key == null ? '' : event.key).toLowerCase();
+    const alt = !!event.altKey;
+    const ctrl = !!event.ctrlKey;
+    const shift = !!event.shiftKey;
+    const meta = !!event.metaKey;
+    if (meta) return false;
+    if (setting === 'alt+p') return key === 'p' && alt && !ctrl && !shift;
+    if (setting === 'ctrl+shift+p') return key === 'p' && ctrl && shift && !alt;
+    if (setting === 'ctrl+.') return key === '.' && ctrl && !alt && !shift;
+    return false;
+  }
+
+  /** 字符串 → UTF-8 base64（uploadTavernFile 要 base64，中文必须先按 UTF-8 编码） */
+  function utf8ToBase64(str) {
+    const bytes = [];
+    const s = String(str == null ? '' : str);
+    for (let i = 0; i < s.length; i++) {
+      let code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        }
+      }
+      if (code < 0x80) bytes.push(code);
+      else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+      else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      else bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+    const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const b0 = bytes[i];
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      out += CHARS[b0 >> 2];
+      out += CHARS[((b0 & 3) << 4) | ((b1 || 0) >> 4)];
+      out += b1 === undefined ? '=' : CHARS[((b1 & 15) << 2) | ((b2 || 0) >> 6)];
+      out += b2 === undefined ? '=' : CHARS[b2 & 63];
+    }
+    return out;
+  }
+
+  /**
+   * 拼自动备份的 JSON 内容。global/card 是条目数组（与导出格式兼容，
+   * 备份文件也能走「导入条目」手动导入）；另带设置与世界书导入记录，
+   * 恢复时整池替换用得上。card 为 null 表示备份时没有打开角色卡。
+   */
+  function buildBackupPayload(input) {
+    const o = input || {};
+    return {
+      __企鹅提词板__: true,
+      __企鹅提词板备份__: true,
+      version: 1,
+      scriptVersion: String(o.scriptVersion || ''),
+      source: 'auto-backup',
+      backedUpAt: o.backedUpAt || new Date().toISOString(),
+      cardName: typeof o.cardName === 'string' ? o.cardName : '',
+      global: Array.isArray(o.globalEntries) ? o.globalEntries : [],
+      card: Array.isArray(o.cardEntries) ? o.cardEntries : null,
+      importedWorldbookEntries: {
+        global: (o.globalImported && typeof o.globalImported === 'object') ? o.globalImported : {},
+        card: (o.cardImported && typeof o.cardImported === 'object') ? o.cardImported : {},
+      },
+      settings: (o.settings && typeof o.settings === 'object') ? o.settings : null,
+    };
+  }
+
+  /** 校验并规整一份备份 JSON；不是提词板备份就返回 null */
+  function parseBackupPayload(data) {
+    if (!data || typeof data !== 'object') return null;
+    if (!data.__企鹅提词板备份__ && !data.__企鹅提词板__) return null;
+    if (!Array.isArray(data.global) && !Array.isArray(data.card)) return null;
+    return {
+      backedUpAt: typeof data.backedUpAt === 'string' ? data.backedUpAt : '',
+      cardName: typeof data.cardName === 'string' ? data.cardName : '',
+      global: Array.isArray(data.global) ? data.global.map(normalizeEntry) : null,
+      card: Array.isArray(data.card) ? data.card.map(normalizeEntry) : null,
+      importedWorldbookEntries: {
+        global: (data.importedWorldbookEntries && typeof data.importedWorldbookEntries.global === 'object'
+          && data.importedWorldbookEntries.global) || {},
+        card: (data.importedWorldbookEntries && typeof data.importedWorldbookEntries.card === 'object'
+          && data.importedWorldbookEntries.card) || {},
+      },
+      settings: (data.settings && typeof data.settings === 'object') ? data.settings : null,
+    };
   }
 
   /** 在已有标题集合里生成一个不重名的标题（重名则追加 2、3、4…） */
@@ -736,7 +958,31 @@
     theme: 'auto',               // auto | dark | light
     ballPosition: null,          // {x, y}
     panelPosition: null,         // {x, y}
+    // v1.4.0 新增
+    sortMode: 'created',         // created | recent | frequent
+    hotkey: 'alt+p',             // off | alt+p | ctrl+shift+p | ctrl+.
+    autoBackup: true,            // 自动备份到酒馆 files（需酒馆助手 4.12+）
+    aiNpcExtract: false,         // AI 辅助 NPC 提取（默认关，会把文本发给当前模型）
+    backupFileName: '',          // uploadTavernFile 返回的实际备份文件名
+    lastBackupAt: 0,             // 上次备份成功的时间戳
   };
+
+  /** 把任意来源的设置规整成合法值（旧设置缺新字段、或被人手改坏时兜底） */
+  function sanitizeSettings(raw) {
+    const s = Object.assign({}, DEFAULT_SETTINGS, raw && typeof raw === 'object' ? raw : {});
+    if (!['append', 'replace', 'cursor'].includes(s.injectMode)) s.injectMode = 'append';
+    if (!['newline', 'space', 'none'].includes(s.appendSeparator)) s.appendSeparator = 'newline';
+    if (!['auto', 'dark', 'light'].includes(s.theme)) s.theme = 'auto';
+    if (!['created', 'recent', 'frequent'].includes(s.sortMode)) s.sortMode = 'created';
+    if (!['off', 'alt+p', 'ctrl+shift+p', 'ctrl+.'].includes(s.hotkey)) s.hotkey = 'alt+p';
+    s.autoCloseAfterInject = s.autoCloseAfterInject !== false;
+    s.showFloatingBall = s.showFloatingBall !== false;
+    s.autoBackup = s.autoBackup !== false;
+    s.aiNpcExtract = s.aiNpcExtract === true;
+    if (typeof s.backupFileName !== 'string') s.backupFileName = '';
+    if (!Number.isFinite(s.lastBackupAt)) s.lastBackupAt = 0;
+    return s;
+  }
 
   /** 把设置里的分隔符名转成实际字符串 */
   const SEPARATOR_MAP = { newline: '\n', space: ' ', none: '' };
@@ -748,6 +994,9 @@
     pool: 'card',                // card | global
     poolPinned: false,           // 用户是否手动切过页签（切过就不再自动改）
     keyword: '',
+    groupFilter: null,           // null=全部，''=未分组，其余=分组名
+    selectedId: null,            // 键盘导航当前选中的条目 id
+    visibleIds: [],              // 当前列表里可见条目的 id 顺序（键盘导航用）
     editingId: null,
     lastClosedAt: 0,
     openModalEl: null,
@@ -1040,13 +1289,17 @@
       rollback();
       return { ok: false, reason: 'save-failed' };
     }
+    // 条目有变更：安排一次防抖自动备份；同时旧的删除撤销条作废
+    // （删除/撤销自身走 mutateStore 时会用 undoGuard 挡住后者）
+    scheduleAutoBackup();
+    if (!undoGuard) clearUndoBar();
     return { ok: true };
   }
 
   function loadAll() {
     globalStore = readStore('global') || emptyStore();
     cardStore = readStore('card');
-    settings = Object.assign({}, DEFAULT_SETTINGS, globalStore.settings || {});
+    settings = sanitizeSettings(globalStore.settings);
     // 用户手动切过页签就尊重他的选择，否则自动挑可用的池
     if (!state.poolPinned) state.pool = cardStore ? 'card' : 'global';
     else if (!cardStore && state.pool === 'card') state.pool = 'global';
@@ -1158,6 +1411,15 @@
   }
   /* __INJECT_SLICE_END__ */
 
+  /** 当前人设名（取不到返回空字符串，绝不抛错） */
+  function getCurrentPersonaNameSafe() {
+    try {
+      const fn = G('getCurrentPersonaName');
+      if (fn) return fn() || '';
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
   /** 点击条目 → 注入 */
   function injectEntry(entry) {
     if (!entry) return;
@@ -1168,10 +1430,20 @@
       return;
     }
 
+    // {{char}} / {{user}} 只在注入内容里展开，标题和描述不展开；
+    // 取不到名字时原样保留并记日志，绝不把占位符吞掉
+    const expanded = expandPlaceholders(parsed.text, parsed.cursor, {
+      char: getCurrentCardName(),
+      user: getCurrentPersonaNameSafe(),
+    });
+    if (expanded.missing.length) {
+      logWarn(`占位符 ${expanded.missing.map((k) => `{{${k}}}`).join('、')} 取不到对应名字，已原样注入`);
+    }
+
     const mode = settings.injectMode;
     const ok = injectToInputBox(
-      parsed.text,
-      parsed.cursor,
+      expanded.text,
+      expanded.cursor,
       mode,
       SEPARATOR_MAP[settings.appendSeparator],
     );
@@ -1180,10 +1452,13 @@
     entry.useCount = (entry.useCount || 0) + 1;
     entry.lastUsedAt = Date.now();
     saveStore(state.pool);
+    scheduleAutoBackup();
+    clearUndoBar();
 
-    log(`注入「${entry.title || '（无标题）'}」：模式=${mode}，光标=${parsed.cursor}，内容=${JSON.stringify(parsed.text)}`);
+    log(`注入「${entry.title || '（无标题）'}」：模式=${mode}，光标=${expanded.cursor}，内容=${JSON.stringify(expanded.text)}`);
     setStatus(`已注入：${entry.title || '（无标题）'}`);
     if (settings.autoCloseAfterInject) closePanel();
+    else renderList();   // 面板还开着时刷新最近/频率排序与选中态
   }
 
   /* ==================== 样式 ==================== */
@@ -1267,7 +1542,24 @@
 }
 #${PANEL_ID} .rpt-search:focus { border-color: var(--rpt-accent); }
 
-#${PANEL_ID} .rpt-list { flex: 1 1 auto; overflow-y: auto; padding: 6px; }
+#${PANEL_ID} .rpt-chips {
+  flex: 0 0 auto; display: flex; gap: 4px; flex-wrap: wrap;
+  padding: 6px 10px; border-bottom: 1px solid var(--rpt-border);
+}
+#${PANEL_ID} .rpt-chip {
+  padding: 2px 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--rpt-border); background: transparent;
+  color: var(--rpt-muted); font: inherit; font-size: 12px; white-space: nowrap;
+  transition: background-color .12s, color .12s;
+}
+#${PANEL_ID} .rpt-chip:hover { background: var(--rpt-hover); color: var(--rpt-fg); }
+#${PANEL_ID} .rpt-chip.rpt-active { background: var(--rpt-accent); border-color: transparent; color: #fff; }
+#${PANEL_ID} .rpt-chip:focus-visible, #${PANEL_ID} .rpt-tab:focus-visible,
+#${PANEL_ID} .rpt-btn:focus-visible, #${PANEL_ID} .rpt-icon:focus-visible {
+  outline: 2px solid var(--rpt-accent); outline-offset: 1px;
+}
+
+#${PANEL_ID} .rpt-list { flex: 1 1 auto; overflow-y: auto; padding: 6px; overscroll-behavior: contain; }
 #${PANEL_ID} .rpt-item {
   display: flex; align-items: center; gap: 8px;
   padding: 8px 10px; border-radius: 8px; cursor: pointer;
@@ -1275,6 +1567,16 @@
 }
 #${PANEL_ID} .rpt-item:hover { background: var(--rpt-hover); border-color: var(--rpt-border); }
 #${PANEL_ID} .rpt-item.rpt-flash { background: var(--rpt-accent); }
+/* 键盘导航选中态：左边一条强调色 + 底色，和单纯 hover 区分开 */
+#${PANEL_ID} .rpt-item.rpt-selected {
+  background: var(--rpt-hover); border-color: var(--rpt-accent);
+  box-shadow: inset 3px 0 0 var(--rpt-accent);
+}
+#${PANEL_ID} .rpt-group-tag {
+  margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 10.5px;
+  font-weight: 400; background: var(--rpt-key); color: var(--rpt-muted);
+  vertical-align: 1px;
+}
 #${PANEL_ID} .rpt-item-main { flex: 1 1 auto; min-width: 0; }
 #${PANEL_ID} .rpt-item-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #${PANEL_ID} .rpt-item-desc {
@@ -1282,7 +1584,19 @@
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #${PANEL_ID} .rpt-item-actions { display: flex; gap: 2px; flex: 0 0 auto; opacity: 0; transition: opacity .12s; }
-#${PANEL_ID} .rpt-item:hover .rpt-item-actions { opacity: 1; }
+#${PANEL_ID} .rpt-item:hover .rpt-item-actions,
+#${PANEL_ID} .rpt-item.rpt-selected .rpt-item-actions { opacity: 1; }
+/* 置顶按钮：已置顶的常显（当状态标记用），未置顶的跟其他操作一起 hover 才显 */
+#${PANEL_ID} .rpt-item-actions .rpt-pin { opacity: .45; filter: grayscale(1); }
+#${PANEL_ID} .rpt-item.rpt-pinned .rpt-item-actions { opacity: 1; }
+#${PANEL_ID} .rpt-item.rpt-pinned .rpt-pin { opacity: 1; filter: none; }
+
+#${PANEL_ID} .rpt-undo {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px; font-size: 12px;
+  background: var(--rpt-card); border-top: 1px solid var(--rpt-border);
+}
+#${PANEL_ID} .rpt-undo-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #${PANEL_ID} .rpt-item-actions .rpt-icon { width: 24px; height: 24px; font-size: 13px; }
 #${PANEL_ID} .rpt-item-actions .rpt-del:hover { background: var(--rpt-danger); color: #fff; }
 #${PANEL_ID} .rpt-empty { padding: 26px 16px; text-align: center; color: var(--rpt-muted); font-size: 12px; line-height: 1.9; }
@@ -1431,7 +1745,7 @@
 .rpt-modal .rpt-row label { flex: 1 1 auto; }
 .rpt-modal select.rpt-input { cursor: pointer; }
 .rpt-modal .rpt-check-list {
-  max-height: 320px; overflow-y: auto; margin-top: 8px;
+  max-height: 320px; overflow-y: auto; overscroll-behavior: contain; margin-top: 8px;
   border: 1px solid var(--rpt-border); border-radius: 8px; padding: 4px;
 }
 .rpt-modal .rpt-check-item {
@@ -1657,10 +1971,19 @@
     ]);
 
     const searchRow = el('div', { class: 'rpt-search-row' }, [
-      el('input', { class: 'rpt-search', placeholder: '🔍 搜索标题或描述…', type: 'text' }),
+      el('input', { class: 'rpt-search', placeholder: '🔍 搜索标题、描述或分组…', type: 'text' }),
     ]);
 
+    // 分组筛选 chips（没有分组时整行隐藏，见 renderGroupChips）
+    const chipsRow = el('div', { class: 'rpt-chips rpt-collapsed' });
+
     const list = el('div', { class: 'rpt-list' });
+
+    // 删除撤销条：单条删除后出现约 6 秒（见 showUndoBar）
+    const undoBar = el('div', { class: 'rpt-undo rpt-collapsed' }, [
+      el('span', { class: 'rpt-undo-text' }),
+      el('button', { class: 'rpt-btn', text: '撤销', dataset: { act: 'undoDelete' }, type: 'button' }),
+    ]);
 
     // 运行日志区：默认折叠，排查问题时展开，可复制给作者
     const logBox = el('div', { class: 'rpt-logs rpt-collapsed' }, [
@@ -1683,7 +2006,9 @@
 
     panel.appendChild(head);
     panel.appendChild(searchRow);
+    panel.appendChild(chipsRow);
     panel.appendChild(list);
+    panel.appendChild(undoBar);
     panel.appendChild(logBox);
     panel.appendChild(foot);
     doc.body.appendChild(panel);
@@ -1701,6 +2026,8 @@
       state.pool = btn.dataset.pool;
       state.poolPinned = true;
       state.keyword = '';
+      state.groupFilter = null;
+      state.selectedId = null;
       clearTimeout(searchTimer);          // 取消挂起的搜索防抖，否则旧关键词会被写回来
       const s = panel.querySelector('.rpt-search');
       if (s) s.value = '';
@@ -1713,6 +2040,7 @@
       else if (act === 'library') openLibraryDialog();
       else if (act === 'settings') openSettings();
       else if (act === 'close') closePanel();
+      else if (act === 'undoDelete') void undoDelete();
       else if (act === 'toggleLogs') toggleLogs();
       else if (act === 'copyLogs') {
         // 成功提示只在复制确认成功后发；失败时状态栏报失败，不能留着"已复制"
@@ -1743,6 +2071,20 @@
       if (btn) handleAct(btn.dataset.act);
     });
 
+    undoBar.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (btn) handleAct(btn.dataset.act);
+    });
+
+    // 分组 chips（事件委托；data-group 为空串表示未分组，缺失表示全部）
+    chipsRow.addEventListener('click', (e) => {
+      const chip = e.target.closest('.rpt-chip');
+      if (!chip) return;
+      state.groupFilter = chip.dataset.group === undefined ? null : chip.dataset.group;
+      state.selectedId = null;
+      renderList();
+    });
+
     // 搜索（防抖；searchTimer 在页签切换时会被清掉）
     searchRow.querySelector('.rpt-search').addEventListener('input', (e) => {
       const v = e.target.value;
@@ -1760,10 +2102,21 @@
         e.stopPropagation();
         if (actBtn.dataset.act === 'edit') openEntryEditor(id);
         else if (actBtn.dataset.act === 'del') confirmDelete(id);
+        else if (actBtn.dataset.act === 'pin') void togglePin(id);
         return;
       }
       const entry = currentEntries().find((x) => x.id === id);
       if (entry) injectEntry(entry);
+    });
+
+    // 鼠标划过哪条，键盘选中态就跟到哪条，免得两种导航各记各的
+    list.addEventListener('mouseover', (e) => {
+      const item = e.target.closest && e.target.closest('.rpt-item');
+      if (!item || item.dataset.id === state.selectedId) return;
+      state.selectedId = item.dataset.id;
+      list.querySelectorAll('.rpt-item').forEach((n) => {
+        n.classList.toggle('rpt-selected', n.dataset.id === state.selectedId);
+      });
     });
 
     applyTheme(panel);
@@ -1799,11 +2152,45 @@
     }
   }
 
+  /** 分组筛选 chips：池里有分组（或正筛着分组）时才显示整行 */
+  function renderGroupChips() {
+    const panel = doc.getElementById(PANEL_ID);
+    if (!panel) return;
+    const row = panel.querySelector('.rpt-chips');
+    if (!row) return;
+    const entries = currentEntries();
+    const groups = entryGroups(entries);
+    // 当前筛选的分组已被删光时自动回到「全部」，免得对着空列表发呆
+    if (state.groupFilter && !groups.includes(state.groupFilter)) state.groupFilter = null;
+    if (!groups.length && state.groupFilter == null) {
+      row.classList.add('rpt-collapsed');
+      row.textContent = '';
+      return;
+    }
+    row.classList.remove('rpt-collapsed');
+    row.textContent = '';
+    const countOf = (g) => entries.filter((e) => (e.group || '') === g).length;
+    const mkChip = (label, value) => {
+      const chip = el('button', {
+        class: `rpt-chip${state.groupFilter === value ? ' rpt-active' : ''}`,
+        text: label,
+        type: 'button',
+      });
+      if (value != null) chip.dataset.group = value;
+      return chip;
+    };
+    row.appendChild(mkChip(`全部 ${entries.length}`, null));
+    for (const g of groups) row.appendChild(mkChip(`${g} ${countOf(g)}`, g));
+    if (countOf('')) row.appendChild(mkChip(`未分组 ${countOf('')}`, ''));
+  }
+
   function renderList() {
     const panel = doc.getElementById(PANEL_ID);
     if (!panel) return;
+    renderGroupChips();
     const list = panel.querySelector('.rpt-list');
     list.textContent = '';
+    state.visibleIds = [];
 
     if (!currentStore()) {
       list.appendChild(el('div', { class: 'rpt-empty' }, [
@@ -1814,10 +2201,18 @@
       return;
     }
 
-    const entries = filterEntries(currentEntries(), state.keyword);
+    // 流水线：搜索 → 分组筛选 → 排序（置顶永远在前）
+    const entries = sortEntries(
+      filterByGroup(filterEntries(currentEntries(), state.keyword), state.groupFilter),
+      settings.sortMode,
+    );
+    state.visibleIds = entries.map((e) => e.id);
+    if (!state.visibleIds.includes(state.selectedId)) {
+      state.selectedId = state.visibleIds.length ? state.visibleIds[0] : null;
+    }
     if (!entries.length) {
-      const isSearching = !!String(state.keyword || '').trim();
-      list.appendChild(el('div', { class: 'rpt-empty' }, isSearching ? [
+      const isFiltering = !!String(state.keyword || '').trim() || state.groupFilter != null;
+      list.appendChild(el('div', { class: 'rpt-empty' }, isFiltering ? [
         '没有匹配的条目。',
       ] : [
         '这里还没有条目。',
@@ -1836,17 +2231,97 @@
     }
 
     for (const entry of entries) {
-      const item = el('div', { class: 'rpt-item', dataset: { id: entry.id } }, [
+      const item = el('div', {
+        class: `rpt-item${entry.pinned ? ' rpt-pinned' : ''}${entry.id === state.selectedId ? ' rpt-selected' : ''}`,
+        dataset: { id: entry.id },
+      }, [
         el('div', { class: 'rpt-item-main' }, [
-          el('div', { class: 'rpt-item-title', text: entry.title || '（无标题）' }),
+          el('div', { class: 'rpt-item-title' }, [
+            entry.title || '（无标题）',
+            entry.group ? el('span', { class: 'rpt-group-tag', text: entry.group }) : null,
+          ]),
           entry.desc ? el('div', { class: 'rpt-item-desc', title: entry.desc, text: entry.desc }) : null,
         ]),
         el('div', { class: 'rpt-item-actions' }, [
+          el('button', {
+            class: 'rpt-icon rpt-pin',
+            title: entry.pinned ? '取消置顶' : '置顶',
+            text: '📌',
+            dataset: { act: 'pin' },
+            type: 'button',
+          }),
           el('button', { class: 'rpt-icon', title: '编辑', text: '✎', dataset: { act: 'edit' }, type: 'button' }),
           el('button', { class: 'rpt-icon rpt-del', title: '删除', text: '×', dataset: { act: 'del' }, type: 'button' }),
         ]),
       ]);
       list.appendChild(item);
+    }
+  }
+
+  /** 置顶/取消置顶 */
+  async function togglePin(id) {
+    const store = currentStore();
+    if (!store) return;
+    const entry = store.entries.find((x) => x.id === id);
+    if (!entry) return;
+    const next = !entry.pinned;
+    const res = await mutateStore(state.pool, (live) => {
+      const target = live.entries.find((x) => x.id === id);
+      if (!target) throw new Error('条目已不存在，可能已被删除');
+      target.pinned = next;
+    });
+    if (res.ok) {
+      renderList();
+      setStatus(next ? `已置顶：${entry.title}` : `已取消置顶：${entry.title}`);
+    }
+  }
+
+  /* ---------- 删除撤销 ---------- */
+  // undoGuard: 删除/撤销自身走 mutateStore 时挡住「新操作清撤销条」的逻辑
+  let undoGuard = false;
+  let undoState = null;   // { pool, entry, index, timer }
+
+  function clearUndoBar() {
+    if (undoState && undoState.timer) clearTimeout(undoState.timer);
+    undoState = null;
+    const panel = doc.getElementById(PANEL_ID);
+    const bar = panel && panel.querySelector('.rpt-undo');
+    if (bar) bar.classList.add('rpt-collapsed');
+  }
+
+  function showUndoBar(pool, entry, index) {
+    clearUndoBar();
+    const panel = doc.getElementById(PANEL_ID);
+    const bar = panel && panel.querySelector('.rpt-undo');
+    if (!bar) return;
+    const text = bar.querySelector('.rpt-undo-text');
+    if (text) text.textContent = `已删除「${entry.title || '（无标题）'}」`;
+    bar.classList.remove('rpt-collapsed');
+    undoState = {
+      pool,
+      entry: JSON.parse(JSON.stringify(entry)),
+      index,
+      timer: setTimeout(clearUndoBar, 6000),
+    };
+  }
+
+  async function undoDelete() {
+    if (!undoState) return;
+    const { pool, entry, index } = undoState;
+    clearUndoBar();
+    undoGuard = true;
+    try {
+      const res = await mutateStore(pool, (live) => {
+        if (live.entries.some((x) => x.id === entry.id)) return;
+        const at = clamp(index, 0, live.entries.length);
+        live.entries.splice(at, 0, normalizeEntry(entry));
+      });
+      if (res.ok) {
+        renderAll();
+        setStatus(`已恢复：${entry.title || '（无标题）'}`);
+      }
+    } finally {
+      undoGuard = false;
     }
   }
 
@@ -1905,7 +2380,7 @@
       `导出时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
       `环境：SillyTavern ${safeVersion('getTavernVersion')} / 酒馆助手 ${safeVersion('getTavernHelperVersion')}`,
       `条目：本卡 ${cardStore ? cardStore.entries.length : '不可用'} 条，通用 ${globalStore ? globalStore.entries.length : '?'} 条`,
-      `设置：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}`,
+      `设置：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，排序=${settings.sortMode}，快捷键=${settings.hotkey}，自动备份=${settings.autoBackup}，AI提取=${settings.aiNpcExtract}`,
       `日志 ${logs.length} 条：`,
       '',
     ].join('\n');
@@ -1967,13 +2442,14 @@
     panel.style.top = top + 'px';
   }
 
-  function openPanel() {
+  function openPanel(force) {
     if (host[INSTANCE_KEY] !== TOKEN) {
       toast('检测到另一个企鹅提词板实例在运行，请到脚本库只保留一个', 'error');
       return;
     }
-    // 同一次点击里刚被"点击外部"关掉时不立刻重开，让入口表现为开关切换
-    if (Date.now() - state.lastClosedAt < 400) return;
+    // 同一次点击里刚被"点击外部"关掉时不立刻重开，让入口表现为开关切换。
+    // 快捷键没有 mousedown 这一环，force 时绕过，免得快速连按没反应。
+    if (!force && Date.now() - state.lastClosedAt < 400) return;
 
     buildPanel();
     const panel = doc.getElementById(PANEL_ID);
@@ -1996,9 +2472,10 @@
     return !!(panel && !panel.classList.contains('rpt-hidden'));
   };
 
-  function togglePanel() {
+  function togglePanel(force) {
+    // 注意：togglePanel 也被直接当事件处理器绑定，参数可能是 Event，只认 true
     if (panelOpen()) closePanel();
-    else openPanel();
+    else openPanel(force === true);
   }
 
   /* ==================== 拖动 ==================== */
@@ -2196,6 +2673,15 @@
     });
     contentArea.value = editing ? editing.content : '';
 
+    // 分组：自由填，datalist 给已有分组做建议；新建时默认跟当前筛选的分组走
+    const groupInput = el('input', {
+      class: 'rpt-input', type: 'text', placeholder: '例如：NPC、常用格式（留空 = 未分组）',
+      value: editing ? (editing.group || '') : (state.groupFilter || ''),
+      list: 'rpt-group-suggestions',
+    });
+    const groupList = el('datalist', { id: 'rpt-group-suggestions' },
+      entryGroups(store.entries).map((g) => el('option', { value: g })));
+
     const preview = el('div', { class: 'rpt-preview' });
     const renderPreview = () => {
       const raw = contentArea.value;
@@ -2204,9 +2690,14 @@
         return;
       }
       const parsed = parseContent(raw);
+      // 预览和真实注入一致：{{char}}/{{user}} 按当前名字展开
+      const expanded = expandPlaceholders(parsed.text, parsed.cursor, {
+        char: getCurrentCardName(),
+        user: getCurrentPersonaNameSafe(),
+      });
       preview.textContent = '';
-      const before = parsed.text.slice(0, parsed.cursor);
-      const after = parsed.text.slice(parsed.cursor);
+      const before = expanded.text.slice(0, expanded.cursor);
+      const after = expanded.text.slice(expanded.cursor);
       preview.appendChild(doc.createTextNode(before));
       preview.appendChild(el('span', { class: 'rpt-caret' }));
       preview.appendChild(doc.createTextNode(after));
@@ -2224,6 +2715,11 @@
         descInput,
       ]),
       el('div', { class: 'rpt-field' }, [
+        el('label', { class: 'rpt-label', text: '分组（可留空）' }),
+        groupInput,
+        groupList,
+      ]),
+      el('div', { class: 'rpt-field' }, [
         el('label', { class: 'rpt-label', text: '注入内容' }),
         contentArea,
         el('div', { class: 'rpt-hint' }, [
@@ -2234,6 +2730,12 @@
           '想注入一个真正的竖线就写 ',
           el('kbd', { text: '\\|' }),
           '。不写标记时光标停在末尾。',
+          el('br'),
+          '占位符 ',
+          el('kbd', { text: '{{char}}' }),
+          ' / ',
+          el('kbd', { text: '{{user}}' }),
+          ' 注入时展开为当前角色名 / 人设名（只展开注入内容）。',
         ]),
         preview,
       ]),
@@ -2255,6 +2757,7 @@
           target.title = title;
           target.desc = descInput.value;
           target.content = content;
+          target.group = groupInput.value.trim();
           target.updatedAt = Date.now();
         } else {
           const titles = live.entries.map((x) => x.title);
@@ -2263,6 +2766,7 @@
             title: uniqueTitle(title, titles),
             desc: descInput.value,
             content,
+            group: groupInput.value.trim(),
             createdAt: Date.now(),
             updatedAt: Date.now(),
           }));
@@ -2300,7 +2804,7 @@
       contentEl: el('div', {}, [
         '确定要删除「',
         el('b', { text: entry.title || '（无标题）' }),
-        '」吗？此操作不可撤销。',
+        '」吗？删除后 6 秒内可以在面板里撤销。',
       ]),
       buttons: [
         { text: '取消' },
@@ -2309,12 +2813,20 @@
           danger: true,
           onClick: async () => {
             if (!storeStillValid(state.pool, store)) return false;
-            const res = await mutateStore(state.pool, (live) => {
-              live.entries = live.entries.filter((x) => x.id !== id);
-            });
+            const index = store.entries.findIndex((x) => x.id === id);
+            undoGuard = true;
+            let res;
+            try {
+              res = await mutateStore(state.pool, (live) => {
+                live.entries = live.entries.filter((x) => x.id !== id);
+              });
+            } finally {
+              undoGuard = false;
+            }
             if (res.ok) {
               renderAll();
               setStatus(`已删除：${entry.title}`);
+              showUndoBar(state.pool, entry, index < 0 ? 0 : index);
             }
             return res.ok;
           },
@@ -2398,6 +2910,7 @@
         if (c.sources.includes('worldbook')) tags.push('世界书');
         if (c.sources.includes('greeting')) tags.push('开场白');
         if (c.sources.includes('chat')) tags.push(c.firstMessageId != null ? `聊天·第${c.firstMessageId}楼` : '聊天');
+        if (c.sources.includes('ai')) tags.push('AI');
         if (c.count > 1) tags.push(`出现${c.count}次`);
         if (c.aliases && c.aliases.length) tags.push(`别名：${c.aliases.join('、')}`);
         if (c.enabled === false) tags.push('世界书已停用');
@@ -2472,10 +2985,13 @@
       // 扫描期间禁用按钮，避免拿着半旧的候选导入
       let loadSeq = 0;
       let importBtn = null;
+      let aiBtn = null;
+      let lastExcludeNames = [];
       const setLoading = (on) => {
         rescanBtn.disabled = on;
         for (const tg of [tgWorldbook, tgGreeting, tgChat, tgGlobal]) tg.input.disabled = on;
         if (importBtn) importBtn.disabled = on;
+        if (aiBtn) aiBtn.disabled = on;
       };
 
       const load = async () => {
@@ -2501,6 +3017,7 @@
         } catch (e) { log('读取当前人设名失败，NPC 扫描未排除人设'); }
         // 群聊时当前角色名为空，群成员本就是可发言角色，单独排除
         for (const n of getGroupMemberNames()) excludeNames.push(n);
+        lastExcludeNames = excludeNames.slice();
 
         /* 来源一：世界书（角色卡绑定 + 聊天世界书，可选全局） */
         if (tgWorldbook.input.checked) {
@@ -2646,6 +3163,121 @@
       }
       rescanBtn.addEventListener('click', () => runLoad());
 
+      /* ---- AI 辅助提取（设置里开启后才出现；纯本地扫描仍是默认路径） ---- */
+      const runAiExtract = async () => {
+        const fnRaw = G('generateRaw');
+        const fnGen = G('generate');
+        if (!fnRaw && !fnGen) {
+          toast('当前酒馆助手没有生成接口，无法 AI 提取', 'warning');
+          return;
+        }
+        setLoading(true);
+        hint.textContent = '正在用当前模型提取 NPC（静默生成，不占发送按钮）…';
+        try {
+          // 摘录：开场白 + 近期聊天，截断到约 6000 字，控制费用与上下文占用
+          const parts = [];
+          try {
+            const fnChar = G('getCharacter');
+            if (fnChar) {
+              const ch = await callApi(fnChar, 'current');
+              const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
+              if (greetings.length) parts.push(`【开场白】\n${String(greetings[0] || '').slice(0, 2000)}`);
+            }
+          } catch (e) { log('AI 提取读取开场白失败，跳过这部分'); }
+          try {
+            const fnLast = G('getLastMessageId');
+            const fnMsgs = G('getChatMessages');
+            if (fnLast && fnMsgs) {
+              const last = await callApi(fnLast);
+              if (Number.isFinite(last) && last >= 0) {
+                const from = Math.max(0, last - 29);
+                const msgs = await callApi(fnMsgs, `${from}-${last}`, { hide_state: 'all', include_swipes: false });
+                const lines = (Array.isArray(msgs) ? msgs : [])
+                  .map((m) => `${m && m.name ? m.name : ''}：${String(m && m.message ? m.message : '').slice(0, 300)}`);
+                if (lines.length) parts.push(`【近期聊天】\n${lines.join('\n')}`);
+              }
+            }
+          } catch (e) { log('AI 提取读取聊天记录失败，跳过这部分'); }
+
+          const excerpt = parts.join('\n\n').slice(0, 6000);
+          if (!excerpt.trim()) {
+            toast('没有可提取的文本（开场白与聊天记录都读不到）', 'warning');
+            hint.textContent = 'AI 提取没有可用文本。';
+            return;
+          }
+
+          const excludeText = lastExcludeNames.filter(Boolean).join('、');
+          const systemPrompt = '你是一个人名提取工具。从用户给出的角色扮演文本里，提取所有登场人物的名字（NPC 与配角）。'
+            + '只返回一个 JSON 字符串数组，例如 ["徐渭","沈砚"]，不要解释、不要代码围栏。'
+            + '不要地点、组织、物品名；不要代词与泛称；同一个人只出现一次。'
+            + (excludeText ? `以下名字不要返回：${excludeText}。` : '');
+          let result;
+          if (fnRaw) {
+            result = await callApi(fnRaw, {
+              ordered_prompts: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: excerpt },
+              ],
+              should_stream: false,
+              should_silence: true,
+            });
+          } else {
+            result = await callApi(fnGen, {
+              user_input: `${systemPrompt}\n\n${excerpt}`,
+              should_stream: false,
+              should_silence: true,
+            });
+          }
+          // 酒馆助手 4.11+ 开启思考返回时结果可能是 { content, reasoning }
+          const text = typeof result === 'string' ? result
+            : (result && typeof result.content === 'string' ? result.content : '');
+          const names = parseAiNpcNames(text);
+          if (!names.length) {
+            toast('AI 没有提取到可用的人名', 'warning');
+            hint.textContent = 'AI 提取完成，但没有可用人名（返回内容无法解析或为空）。';
+            logWarn(`AI 提取返回无法解析：${String(text).slice(0, 200)}`);
+            return;
+          }
+
+          // 并入现有候选：与本地候选去重、排除主角色/人设/已有条目；
+          // AI 新名字默认不勾选，已勾选状态保持不变
+          const aiRaw = names.map((name) => ({
+            name, aliases: [], score: 2, count: 0,
+            preview: 'AI 辅助提取', snippets: [], sources: ['ai'],
+          }));
+          const merged = mergeNpcCandidates([...candidates, ...aiRaw], {
+            excludeNames: lastExcludeNames,
+            existingTitles: store.entries.map((x) => x.title),
+          });
+          const before = new Set(candidates.map((c) => c.name));
+          candidates = merged.candidates;
+          const added = candidates.filter((c) => !before.has(c.name)).length;
+          hint.textContent = `AI 提取到 ${names.length} 个名字，新并入候选 ${added} 个（带 AI 标签，默认不勾选，请自行确认）。`;
+          log(`AI 辅助 NPC 提取完成：返回 ${names.length} 个名字，新并入 ${added} 个`);
+          renderCandidates();
+        } catch (e) {
+          logError('AI 辅助提取失败', e);
+          toast('AI 提取失败：' + (e && e.message ? e.message : e), 'error');
+          hint.textContent = 'AI 提取失败（可能是没有可用模型或接口报错），详情见日志。本地扫描结果不受影响。';
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      if (settings.aiNpcExtract) {
+        aiBtn = el('button', { class: 'rpt-btn', text: '🤖 AI 辅助提取', type: 'button' });
+        aiBtn.addEventListener('click', () => { void runAiExtract(); });
+        const aiRow = el('div', { class: 'rpt-row' }, [
+          aiBtn,
+          el('span', {
+            class: 'rpt-hint',
+            text: '会把开场白与近期聊天摘录发给当前酒馆模型提取人名，可能产生 API 费用；结果默认不勾选。',
+          }),
+        ]);
+        aiRow.style.flexWrap = 'wrap';
+        pane.appendChild(aiRow);
+      }
+
       importBtn = el('button', {
           class: 'rpt-btn rpt-primary', text: '导入所选NPC', type: 'button',
           onclick: async (e) => {
@@ -2664,6 +3296,7 @@
                   title,
                   desc: npcDesc(c),
                   content: defaultContent(c.name),
+                  group: 'NPC',
                   // 世界书来源的保持旧 source 形态，让「从世界书导入」页签的去重继续生效
                   source: wb
                     ? { type: 'worldbook', worldbook: wb.worldbook, entryName: wb.entryName, npc: true, npcSources: c.sources.slice() }
@@ -2935,6 +3568,7 @@
                   title,
                   desc: '',
                   content: defaultContent(c.name),
+                  group: '世界书',
                   source: { type: 'worldbook', worldbook: c.worldbook, entryName: c.name },
                   createdAt: Date.now(),
                   updatedAt: Date.now(),
@@ -3079,6 +3713,7 @@
                   title,
                   desc: item.desc,
                   content: item.content,
+                  group: '预设',
                   source: { type: 'library', libraryTitle: item.title },
                   createdAt: Date.now(),
                   updatedAt: Date.now(),
@@ -3095,6 +3730,164 @@
         },
       ],
     });
+  }
+
+  /* ==================== 自动备份 ==================== */
+  // 用酒馆助手 4.12+ 的 uploadTavernFile/getTavernFile 把两池条目+设置
+  // 备份到酒馆存档的 users/files/。接口不存在（旧版酒馆助手）时整体降级：
+  // 设置里禁用开关并说明，绝不影响主流程。备份失败只记日志，不打扰用户。
+
+  const BACKUP_FILENAME = 'penguin-cue-card-backup.json';
+  const BACKUP_PRERESTORE_FILENAME = 'penguin-cue-card-backup-prerestore.json';
+  let backupTimer = null;
+  let backupInFlight = false;
+
+  const backupAvailable = () => !!(G('uploadTavernFile') && G('getTavernFile'));
+
+  function currentBackupPayload() {
+    return buildBackupPayload({
+      scriptVersion: SCRIPT_VERSION,
+      cardName: getCurrentCardName(),
+      globalEntries: globalStore ? globalStore.entries : [],
+      cardEntries: cardStore ? cardStore.entries : null,
+      globalImported: globalStore ? globalStore.importedWorldbookEntries : {},
+      cardImported: cardStore ? cardStore.importedWorldbookEntries : {},
+      settings: Object.assign({}, settings),
+    });
+  }
+
+  /** 条目/设置变更后防抖安排一次自动备份 */
+  function scheduleAutoBackup() {
+    if (!settings.autoBackup || !backupAvailable()) return;
+    clearTimeout(backupTimer);
+    backupTimer = setTimeout(() => { void doBackup({ silent: true }); }, 1500);
+  }
+
+  /**
+   * 执行一次备份。silent=true（自动）时失败只记日志；
+   * 手动时用 toast 报告结果。返回是否成功。
+   */
+  async function doBackup(opts = {}) {
+    const silent = !!opts.silent;
+    const fnUpload = G('uploadTavernFile');
+    if (!fnUpload) {
+      if (!silent) toast('自动备份需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
+      return false;
+    }
+    if (backupInFlight) return false;
+    backupInFlight = true;
+    try {
+      const payload = currentBackupPayload();
+      const base64 = utf8ToBase64(JSON.stringify(payload, null, 2));
+      // 返回的是实际存储文件名，可能与期望不同；之后读取/删除都要用它
+      const actual = await callApi(fnUpload, BACKUP_FILENAME, base64);
+      const actualName = typeof actual === 'string' && actual ? actual : BACKUP_FILENAME;
+      const previous = settings.backupFileName;
+      settings.backupFileName = actualName;
+      settings.lastBackupAt = Date.now();
+      // 实际文件名变了就删掉旧文件，保持 files 里只有一份备份
+      if (previous && previous !== actualName) {
+        try {
+          const fnDelete = G('deleteTavernFile');
+          if (fnDelete) await callApi(fnDelete, previous);
+        } catch (e) { log('删除旧备份文件失败（不影响新备份）', e); }
+      }
+      // 把实际文件名落盘；这一步失败不算备份失败，下次会重新上传
+      try { await saveStore('global'); } catch (e) { /* ignore */ }
+      log(`自动备份完成：${actualName}（通用 ${payload.global.length} 条，本卡 ${payload.card ? payload.card.length : '无卡'} 条）`);
+      if (!silent) toast('备份完成', 'success');
+      return true;
+    } catch (e) {
+      logError('自动备份失败', e);
+      if (!silent) toast('备份失败：' + (e && e.message ? e.message : e), 'error');
+      return false;
+    } finally {
+      backupInFlight = false;
+    }
+  }
+
+  /** 从备份恢复：整池替换 + 确认；恢复前先把当前数据另存一份，恢复错了还能找回来 */
+  async function restoreFromBackup() {
+    const fnGet = G('getTavernFile');
+    if (!fnGet) {
+      toast('从备份恢复需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
+      return;
+    }
+    let backup;
+    try {
+      const response = await callApi(fnGet, settings.backupFileName || BACKUP_FILENAME);
+      if (response && response.ok === false) throw new Error(`读取备份文件失败（HTTP ${response.status || '?'}）`);
+      let data = null;
+      if (response && typeof response.json === 'function') data = await response.json();
+      else if (response && typeof response.text === 'function') data = JSON.parse(await response.text());
+      backup = parseBackupPayload(data);
+    } catch (e) {
+      logError('读取备份失败', e);
+      toast('读取备份失败：' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
+    if (!backup) {
+      toast('备份文件内容无法识别（可能还没有备份过）', 'warning');
+      return;
+    }
+
+    const when = backup.backedUpAt
+      ? new Date(backup.backedUpAt).toLocaleString('zh-CN', { hour12: false })
+      : '未知时间';
+    const cardLine = backup.card == null
+      ? '本卡池：备份时没有打开角色卡，不恢复'
+      : `本卡池 ${backup.card.length} 条${backup.cardName ? `（来自「${backup.cardName}」）` : ''}`
+        + (cardStore ? '，将替换当前卡的本卡池' : '，但当前没有打开角色卡，将跳过');
+    const ok = await askConfirm('从备份恢复', [
+      `备份时间：${when}`,
+      el('br'),
+      `通用池 ${backup.global ? backup.global.length : 0} 条，将整池替换当前通用池。`,
+      el('br'),
+      cardLine + '。',
+      el('br'),
+      '设置也会恢复为备份时的样子。恢复前会把当前数据另存为 prerestore 备份文件。',
+    ], { danger: true, okText: '确认恢复' });
+    if (!ok) return;
+
+    // 恢复前另存当前数据（失败只记日志，不拦恢复——用户已经确认过了）
+    try {
+      const fnUpload = G('uploadTavernFile');
+      if (fnUpload) {
+        await callApi(fnUpload, BACKUP_PRERESTORE_FILENAME,
+          utf8ToBase64(JSON.stringify(currentBackupPayload(), null, 2)));
+        log(`恢复前已另存当前数据：${BACKUP_PRERESTORE_FILENAME}`);
+      }
+    } catch (e) {
+      logError('恢复前另存当前数据失败', e);
+    }
+
+    if (backup.global) {
+      const res = await mutateStore('global', (live) => {
+        live.entries = backup.global;
+        live.importedWorldbookEntries = backup.importedWorldbookEntries.global || {};
+      });
+      if (!res.ok) { toast('恢复通用池失败，已中止', 'error'); return; }
+    }
+    if (backup.card && cardStore) {
+      const res = await mutateStore('card', (live) => {
+        live.entries = backup.card;
+        live.importedWorldbookEntries = backup.importedWorldbookEntries.card || {};
+      });
+      if (!res.ok) { toast('恢复本卡池失败（通用池已恢复）', 'error'); return; }
+    }
+    if (backup.settings) {
+      const keepFileName = settings.backupFileName;
+      settings = sanitizeSettings(backup.settings);
+      settings.backupFileName = keepFileName || settings.backupFileName;
+      await saveStore('global');
+      buildBall();
+    }
+    state.groupFilter = null;
+    state.selectedId = null;
+    renderAll();
+    setStatus('已从备份恢复');
+    toast('已从备份恢复', 'success');
+    log(`已从备份恢复（备份时间 ${when}）`);
   }
 
   /* ==================== 设置 ==================== */
@@ -3127,6 +3920,40 @@
     ]);
     themeSelect.value = settings.theme || 'auto';
 
+    const sortSelect = el('select', { class: 'rpt-input' }, [
+      el('option', { value: 'created', text: '添加顺序（默认）' }),
+      el('option', { value: 'recent', text: '最近使用在前' }),
+      el('option', { value: 'frequent', text: '最常用在前' }),
+    ]);
+    sortSelect.value = settings.sortMode || 'created';
+
+    const hotkeySelect = el('select', { class: 'rpt-input' }, [
+      el('option', { value: 'off', text: '关闭' }),
+      el('option', { value: 'alt+p', text: 'Alt + P（默认）' }),
+      el('option', { value: 'ctrl+shift+p', text: 'Ctrl + Shift + P' }),
+      el('option', { value: 'ctrl+.', text: 'Ctrl + .' }),
+    ]);
+    hotkeySelect.value = settings.hotkey || 'alt+p';
+
+    const canBackup = backupAvailable();
+    const autoBackupBox = el('input', { type: 'checkbox' });
+    autoBackupBox.checked = !!settings.autoBackup && canBackup;
+    autoBackupBox.disabled = !canBackup;
+    const backupStatus = el('div', { class: 'rpt-hint' });
+    const refreshBackupStatus = () => {
+      if (!canBackup) {
+        backupStatus.textContent = '当前酒馆助手没有文件接口，自动备份不可用（需要酒馆助手 4.12+）。手动导出条目不受影响。';
+      } else if (settings.lastBackupAt) {
+        backupStatus.textContent = `上次备份：${new Date(settings.lastBackupAt).toLocaleString('zh-CN', { hour12: false })}（文件 ${settings.backupFileName || BACKUP_FILENAME}，在酒馆存档 users/files/ 里）`;
+      } else {
+        backupStatus.textContent = '还没有备份过。开启后条目或设置变更会自动备份到酒馆存档 users/files/。';
+      }
+    };
+    refreshBackupStatus();
+
+    const aiBox = el('input', { type: 'checkbox' });
+    aiBox.checked = !!settings.aiNpcExtract;
+
     const body = el('div', {}, [
       el('div', { class: 'rpt-hint', style: 'margin-bottom:12px;' }, [
         '把常写的角色名、台词格式存成条目，点一下注入输入框，光标停在预设位置。',
@@ -3152,6 +3979,40 @@
         el('label', { class: 'rpt-label', text: '面板配色' }),
         themeSelect,
       ]),
+      el('div', { class: 'rpt-field' }, [
+        el('label', { class: 'rpt-label', text: '条目排序（置顶永远在前）' }),
+        sortSelect,
+      ]),
+      el('div', { class: 'rpt-field' }, [
+        el('label', { class: 'rpt-label', text: '打开/关闭面板快捷键' }),
+        hotkeySelect,
+        el('div', { class: 'rpt-hint', text: '面板打开时可用 ↑↓ 选条目、Enter 注入、Esc 关闭。若与浏览器或其他扩展冲突，换一个或关闭。' }),
+      ]),
+      el('hr', { style: 'border:none;border-top:1px solid var(--rpt-border);margin:14px 0;' }),
+
+      el('div', { class: 'rpt-row' }, [
+        el('label', {}, [autoBackupBox, ' 自动备份条目与设置到酒馆 files']),
+      ]),
+      backupStatus,
+      el('div', { class: 'rpt-row' }, [
+        el('button', {
+          class: 'rpt-btn', text: '立即备份', type: 'button',
+          onclick: async (e) => {
+            e.target.disabled = true;
+            await doBackup({ silent: false });
+            refreshBackupStatus();
+            e.target.disabled = false;
+          },
+        }),
+        el('button', {
+          class: 'rpt-btn', text: '从备份恢复…', type: 'button',
+          onclick: () => { void restoreFromBackup(); },
+        }),
+      ]),
+      el('div', { class: 'rpt-row' }, [
+        el('label', {}, [aiBox, ' AI 辅助 NPC 提取（批量导入里多一个按钮）']),
+      ]),
+      el('div', { class: 'rpt-hint', text: '开启后，NPC列表里可让当前酒馆模型从开场白与近期聊天提取人名。会把文本发给当前模型，可能产生 API 费用；默认关闭，纯本地扫描不受影响。' }),
       el('hr', { style: 'border:none;border-top:1px solid var(--rpt-border);margin:14px 0;' }),
 
       el('div', { class: 'rpt-row' }, [
@@ -3168,7 +4029,7 @@
         '里（角色卡数据的 extensions 字段），所以分享角色卡时会一起带走；',
         '反过来，',
         el('b', { text: '更新或替换角色卡会让本卡条目变成新卡里的内容' }),
-        '——新卡没带就会清空。更新卡前请先导出备份。',
+        '——新卡没带就会清空。开着自动备份（酒馆助手 4.12+）时可以从备份恢复；否则更新卡前请先导出备份。',
         el('br'),
         '· 「通用」条目存在酒馆全局变量里，跨角色卡通用，随用户存档。',
       ]),
@@ -3194,6 +4055,10 @@
       settings.autoCloseAfterInject = autoClose.checked;
       settings.showFloatingBall = showBall.checked;
       settings.theme = themeSelect.value;
+      settings.sortMode = sortSelect.value;
+      settings.hotkey = hotkeySelect.value;
+      if (canBackup) settings.autoBackup = autoBackupBox.checked;
+      settings.aiNpcExtract = aiBox.checked;
       // settings 是模块级单例，改动已经落在内存里了；写盘失败必须如实报错，
       // 否则用户看到"已保存"，重载后设置又变回去。
       const ok = await saveStore('global');
@@ -3204,7 +4069,9 @@
       buildBall();
       const panel = doc.getElementById(PANEL_ID);
       if (panel) applyTheme(panel);
-      log(`设置已保存：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，悬浮球=${settings.showFloatingBall}，配色=${settings.theme}`);
+      renderList();
+      scheduleAutoBackup();
+      log(`设置已保存：注入方式=${settings.injectMode}，分隔符=${settings.appendSeparator}，自动收起=${settings.autoCloseAfterInject}，悬浮球=${settings.showFloatingBall}，配色=${settings.theme}，排序=${settings.sortMode}，快捷键=${settings.hotkey}，自动备份=${settings.autoBackup}，AI提取=${settings.aiNpcExtract}`);
       setStatus('设置已保存');
       return true;
     };
@@ -3769,11 +4636,51 @@
       closePanel();
     }, true);
 
-    // Esc 关闭（弹窗优先）
+    // 键盘：Esc 关闭（弹窗优先）；可选快捷键开关面板；
+    // 面板打开且焦点在面板内时，↑↓ 选条目、Enter 注入
     onPage(doc, 'keydown', (e) => {
-      if (e.key !== 'Escape') return;
-      if (modalOpen()) { closeModal(); return; }
-      if (panelOpen()) closePanel();
+      if (e.key === 'Escape') {
+        if (modalOpen()) { closeModal(); return; }
+        if (panelOpen()) closePanel();
+        return;
+      }
+      if (e.isComposing) return;
+      // 快捷键都是组合键，打字时不会误触；弹窗开着时不开关面板
+      if (!modalOpen() && matchHotkey(e, settings.hotkey)) {
+        e.preventDefault();
+        togglePanel(true);
+        return;
+      }
+      if (!panelOpen() || modalOpen()) return;
+      const panel = doc.getElementById(PANEL_ID);
+      if (!panel || !e.target || typeof e.target.closest !== 'function') return;
+      // 只在焦点位于面板内时接管方向键/Enter，酒馆输入框里打字不受影响
+      if (!panel.contains(e.target)) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (!state.visibleIds.length) return;
+        e.preventDefault();
+        const idx = state.visibleIds.indexOf(state.selectedId);
+        const next = e.key === 'ArrowDown'
+          ? Math.min(state.visibleIds.length - 1, idx + 1)
+          : Math.max(0, idx - 1);
+        state.selectedId = state.visibleIds[next < 0 ? 0 : next];
+        panel.querySelectorAll('.rpt-item').forEach((n) => {
+          const on = n.dataset.id === state.selectedId;
+          n.classList.toggle('rpt-selected', on);
+          if (on && typeof n.scrollIntoView === 'function') {
+            n.scrollIntoView({ block: 'nearest' });
+          }
+        });
+      } else if (e.key === 'Enter') {
+        // 搜索框里回车注入选中条目；按钮上回车保持按钮自身行为
+        const tag = e.target.tagName;
+        if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        const entry = currentEntries().find((x) => x.id === state.selectedId);
+        if (entry) {
+          e.preventDefault();
+          injectEntry(entry);
+        }
+      }
     });
 
     // 窗口尺寸变化：把面板与悬浮球夹回视口
@@ -3804,6 +4711,9 @@
             closeModal();
             toast('聊天或角色卡已切换，操作已取消', 'warning');
           }
+          clearUndoBar();
+          state.groupFilter = null;
+          state.selectedId = null;
           loadAll();
           if (panelOpen()) renderAll();
         });

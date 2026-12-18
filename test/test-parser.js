@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, esc, clamp, LIBRARY };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, esc, clamp, LIBRARY };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -402,6 +402,86 @@ check('夹取: 正常', F.clamp(5, 0, 10), 5);
 check('夹取: 下界', F.clamp(-5, 0, 10), 0);
 check('夹取: 上界', F.clamp(50, 0, 10), 10);
 check('夹取: NaN 兜底', F.clamp('x', 3, 10), 3);
+
+/* ---------- v1.4.0：置顶/分组/排序 ---------- */
+const oldEntry = F.normalizeEntry({ id: 'x1', title: '旧条目', desc: '', content: '甲：“|”' });
+check('兼容: 旧条目 pinned 缺省 false', oldEntry.pinned, false);
+check('兼容: 旧条目 group 缺省空', oldEntry.group, '');
+check('兼容: 新字段规整', [F.normalizeEntry({ pinned: true, group: ' NPC ' }).pinned, F.normalizeEntry({ pinned: 'yes', group: 42 }).group], [true, '']);
+
+const sortPool = [
+  { id: 'a', title: '甲', useCount: 1, lastUsedAt: 100, pinned: false, group: 'NPC' },
+  { id: 'b', title: '乙', useCount: 9, lastUsedAt: 50, pinned: false, group: '' },
+  { id: 'c', title: '丙', useCount: 0, lastUsedAt: 0, pinned: true, group: '预设' },
+  { id: 'd', title: '丁', useCount: 9, lastUsedAt: 200, pinned: false, group: 'NPC' },
+];
+check('排序: 添加顺序置顶在前', F.sortEntries(sortPool, 'created').map((e) => e.id), ['c', 'a', 'b', 'd']);
+check('排序: 最近使用置顶在前', F.sortEntries(sortPool, 'recent').map((e) => e.id), ['c', 'd', 'a', 'b']);
+check('排序: 最常用同频看最近', F.sortEntries(sortPool, 'frequent').map((e) => e.id), ['c', 'd', 'b', 'a']);
+check('排序: 不改原数组顺序', sortPool.map((e) => e.id), ['a', 'b', 'c', 'd']);
+check('分组: 列出分组名', F.entryGroups(sortPool), ['预设', 'NPC']);
+check('分组: 按分组筛', F.filterByGroup(sortPool, 'NPC').map((e) => e.id), ['a', 'd']);
+check('分组: 未分组', F.filterByGroup(sortPool, '').map((e) => e.id), ['b']);
+check('分组: 全部', F.filterByGroup(sortPool, null).length, 4);
+check('搜索: 能搜分组名', F.filterEntries(sortPool, '预设').map((e) => e.id), ['c']);
+
+/* ---------- v1.4.0：占位符展开 ---------- */
+check('占位符: char 展开光标修正',
+  F.expandPlaceholders('{{char}}：“”', 10, { char: '徐渭', user: '阿宁' }),
+  { text: '徐渭：“”', cursor: 4, missing: [] });
+check('占位符: user 展开',
+  F.expandPlaceholders('{{user}}说：“”', 10, { char: '徐渭', user: '阿宁' }).text,
+  '阿宁说：“”');
+check('占位符: 光标在占位符前不受影响',
+  F.expandPlaceholders('“”{{char}}', 1, { char: '徐渭' }).cursor, 1);
+check('占位符: 光标在占位符内停到替换末尾',
+  F.expandPlaceholders('{{char}}：“”', 3, { char: '徐渭' }).cursor, 2);
+check('占位符: 取不到名字原样保留',
+  F.expandPlaceholders('{{char}}：“”', 9, { char: '', user: '阿宁' }),
+  { text: '{{char}}：“”', cursor: 9, missing: ['char'] });
+check('占位符: 大小写与空格容忍',
+  F.expandPlaceholders('{{ Char }}', 10, { char: '徐渭' }).text, '徐渭');
+check('占位符: 未知宏不展开',
+  F.expandPlaceholders('{{time}}', 8, { char: '徐渭' }).text, '{{time}}');
+
+/* ---------- v1.4.0：AI 名字解析 ---------- */
+check('AI解析: 纯 JSON 数组', F.parseAiNpcNames('["徐渭","沈砚"]'), ['徐渭', '沈砚']);
+check('AI解析: 带围栏与解释', F.parseAiNpcNames('提取结果如下：\n```json\n["徐渭", "柳娘"]\n```'), ['徐渭', '柳娘']);
+check('AI解析: 逐行兜底', F.parseAiNpcNames('徐渭\n沈砚\n柳娘'), ['徐渭', '沈砚', '柳娘']);
+check('AI解析: 去重与停用词', F.parseAiNpcNames('["徐渭","徐渭","他","青云城","NPC"]'), ['徐渭', '青云城']);
+check('AI解析: 空返回', F.parseAiNpcNames(''), []);
+check('AI解析: 非字符串元素跳过', F.parseAiNpcNames('[123, "徐渭", null]'), ['徐渭']);
+
+/* ---------- v1.4.0：快捷键匹配 ---------- */
+check('快捷键: Alt+P 命中', F.matchHotkey({ key: 'p', altKey: true }, 'alt+p'), true);
+check('快捷键: 单按 P 不命中', F.matchHotkey({ key: 'p' }, 'alt+p'), false);
+check('快捷键: Ctrl+Shift+P 命中', F.matchHotkey({ key: 'P', ctrlKey: true, shiftKey: true }, 'ctrl+shift+p'), true);
+check('快捷键: Ctrl+P 不冒充 Ctrl+Shift+P', F.matchHotkey({ key: 'p', ctrlKey: true }, 'ctrl+shift+p'), false);
+check('快捷键: Ctrl+. 命中', F.matchHotkey({ key: '.', ctrlKey: true }, 'ctrl+.'), true);
+check('快捷键: 关闭时永不命中', F.matchHotkey({ key: 'p', altKey: true }, 'off'), false);
+check('快捷键: 带 Meta 不命中', F.matchHotkey({ key: 'p', altKey: true, metaKey: true }, 'alt+p'), false);
+
+/* ---------- v1.4.0：备份 payload 与 base64 ---------- */
+check('base64: 中文 UTF-8', F.utf8ToBase64('企鹅'), Buffer.from('企鹅', 'utf8').toString('base64'));
+check('base64: JSON 往返', Buffer.from(F.utf8ToBase64('{"a":"徐渭"}'), 'base64').toString('utf8'), '{"a":"徐渭"}');
+check('base64: 空串', F.utf8ToBase64(''), '');
+
+const backupPayload = F.buildBackupPayload({
+  scriptVersion: '1.4.0',
+  cardName: '林澈',
+  globalEntries: [{ id: 'g1', title: '通用条目', desc: '', content: '甲：“|”', group: '预设', pinned: true }],
+  cardEntries: [{ id: 'c1', title: '本卡条目', desc: '', content: '乙：“|”' }],
+  globalImported: {},
+  cardImported: { '江湖书': ['NPC-徐渭'] },
+  settings: { sortMode: 'recent' },
+});
+check('备份: 带来源标记', [backupPayload.__企鹅提词板备份__, backupPayload.source], [true, 'auto-backup']);
+const parsedBackup = F.parseBackupPayload(JSON.parse(JSON.stringify(backupPayload)));
+check('备份: 解析回两池', [parsedBackup.global.map((e) => e.title), parsedBackup.card.map((e) => e.title)], [['通用条目'], ['本卡条目']]);
+check('备份: 新字段往返保留', [parsedBackup.global[0].group, parsedBackup.global[0].pinned], ['预设', true]);
+check('备份: 设置往返保留', parsedBackup.settings.sortMode, 'recent');
+check('备份: 非提词板 JSON 拒绝', F.parseBackupPayload({ foo: 'bar' }), null);
+check('备份: 无卡时 card 为 null', F.buildBackupPayload({ globalEntries: [], cardEntries: null }).card, null);
 
 /* ---------- 汇总 ---------- */
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);

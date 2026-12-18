@@ -265,8 +265,8 @@ Object.assign(tables[key], copy);
 saves.push({ type: key, vars: copy});
 },
 deleteVariable: async () => {},
-getTavernVersion: () => '1.19.0',
-getTavernHelperVersion: () => '4.5.0',
+getTavernVersion: () => '1.19.1',
+getTavernHelperVersion: () => '4.13.1',
 getCurrentCharacterName: () => '林澈',
 getCurrentPersonaName: () => '阿宁',
 getCharWorldbookNames: async () => ({ primary: '江湖书', additional: []}),
@@ -279,12 +279,38 @@ getChatMessages: (range) => {
 if (range!== '0-4') throw new Error(`意外的聊天范围：${range}`);
 return chat;
 },
+// v1.4.0：酒馆 files（4.12+）与静默生成。files 存 base64 解码后的文本，方便断言
+uploadTavernFile: async (filename, base64) => {
+const text = Buffer.from(base64, 'base64').toString('utf8');
+tavernFiles[filename] = text;
+uploadLog.push({ filename, text });
+return filename;
+},
+getTavernFile: async (filename) => {
+if (!(filename in tavernFiles)) return { ok: false, status: 404, json: async () => { throw new Error('not found'); } };
+const text = tavernFiles[filename];
+return { ok: true, status: 200, json: async () => JSON.parse(text), text: async () => text };
+},
+deleteTavernFile: async (filename) => {
+const had = filename in tavernFiles;
+delete tavernFiles[filename];
+return had;
+},
+generateRaw: async (config) => {
+generateLog.push(config);
+return '["徐渭","白芷","林澈","阿宁"]';
+},
 };
+
+const tavernFiles = {};
+const uploadLog = [];
+const generateLog = [];
 
 function makeSandbox() {
 const doc = makeDoc();
 const sandbox = {
 console,
+Event: class { constructor(type, opts) { this.type = type; this.bubbles = !!(opts && opts.bubbles); } },
 setTimeout, clearTimeout, setInterval, clearInterval,
 Date, Math, JSON, Promise, Number, String, Array, Object, Set, Map, RegExp, Error,
 crypto: require('crypto').webcrypto,
@@ -666,6 +692,177 @@ TavernHelper.deleteVariable = origDelete;
 }
 }
 
+/* ---------- v1.4.0：分组/置顶/快捷键/键盘注入/占位符/删除撤销/备份恢复/AI ---------- */
+
+async function v140Scenario() {
+resetData();
+for (const k of Object.keys(tavernFiles)) delete tavernFiles[k];
+uploadLog.length = 0;
+generateLog.length = 0;
+TavernHelper.getCurrentCharacterName = () => '林澈';
+tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { aiNpcExtract: true }, entries: [
+{ id: 'a', title: '甲', desc: '', content: '甲：“|”', group: 'NPC', useCount: 1, lastUsedAt: 100 },
+{ id: 'b', title: '乙', desc: '', content: '乙：“|”', group: '预设' },
+{ id: 'c', title: '丙', desc: '', content: '丙：“|”' },
+{ id: 'd', title: '丁', desc: '', content: '{{char}}对{{user}}说：“|”', group: 'NPC' },
+]}};
+tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {}}};
+
+const { doc, panel } = await bootPanel();
+// 酒馆输入框（注入目标）
+const ta = doc.createElement('textarea');
+ta.id = 'send_textarea';
+ta.value = '';
+ta.selectionStart = 0;
+ta.selectionEnd = 0;
+ta.dispatchEvent = () => true;
+ta.setSelectionRange = (s, e) => { ta.selection = [s, e]; };
+doc.body.appendChild(ta);
+
+// 切到通用池
+fire(panel.querySelector('.rpt-tab[data-pool="global"]'), 'click');
+await flush();
+const titles = () => panel.querySelectorAll('.rpt-item-title').map((t) => t.textContent.replace(/NPC|预设/g, ''));
+check('v140: 通用池四条', titles(), ['甲', '乙', '丙', '丁']);
+const chips = () => panel.querySelectorAll('.rpt-chip');
+check('v140: 分组 chips 出现', chips().map((c) => c.textContent), ['全部 4', '预设 1', 'NPC 2', '未分组 1']);
+fire(chips().find((c) => c.textContent.startsWith('NPC')), 'click');
+await flush();
+check('v140: 按 NPC 分组筛选', titles(), ['甲', '丁']);
+fire(chips().find((c) => c.textContent.startsWith('全部')), 'click');
+await flush();
+check('v140: 回到全部', titles().length, 4);
+
+// 置顶乙 → 排到最前并落盘
+const itemOf = (title) => panel.querySelectorAll('.rpt-item').find((it) => it.querySelector('.rpt-item-title').textContent.startsWith(title));
+fire(itemOf('乙').querySelector('[data-act="pin"]'), 'click');
+await flush();
+check('v140: 置顶后排最前', titles(), ['乙', '甲', '丙', '丁']);
+check('v140: 置顶已落盘', tables.global['企鹅提词板'].entries.find((e) => e.title === '乙').pinned, true);
+
+// 编辑弹窗里能看到分组
+fire(itemOf('甲').querySelector('[data-act="edit"]'), 'click');
+await flush();
+const editor = modalOf(doc);
+check('v140: 编辑弹窗分组字段', editor.querySelectorAll('.rpt-input').map((i) => i.attrs.value), ['甲', '', 'NPC']);
+fire(btnByText(editor, '取消'), 'click');
+await flush();
+
+// 快捷键 Alt+P 关/开（快速连按也要生效）
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+check('v140: Alt+P 关闭面板', panel.classList.contains('rpt-hidden'), true);
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+check('v140: Alt+P 重新打开', panel.classList.contains('rpt-hidden'), false);
+fire(doc.body, 'keydown', { key: 'p' });
+check('v140: 单按 P 不误触', panel.classList.contains('rpt-hidden'), false);
+
+// 键盘导航：选中态跟随条目（置顶重排后仍选着甲），↓ 到丙、↑ 回甲，Enter 注入
+const search = panel.querySelector('.rpt-search');
+const selectedTitle = () => panel.querySelector('.rpt-item.rpt-selected').querySelector('.rpt-item-title').textContent;
+check('v140: 选中态跟随条目', selectedTitle().startsWith('甲'), true);
+fire(search, 'keydown', { key: 'ArrowDown' });
+check('v140: ↓ 选到丙', selectedTitle().startsWith('丙'), true);
+fire(search, 'keydown', { key: 'ArrowUp' });
+check('v140: ↑ 回到甲', selectedTitle().startsWith('甲'), true);
+fire(search, 'keydown', { key: 'Enter' });
+await flush();
+check('v140: Enter 注入甲', ta.value, '甲：“”');
+check('v140: 注入光标在引号中间', ta.selection, [3, 3]);
+check('v140: 注入后自动收起', panel.classList.contains('rpt-hidden'), true);
+check('v140: 使用次数已记录', tables.global['企鹅提词板'].entries.find((e) => e.title === '甲').useCount, 2);
+
+// 占位符展开：点丁
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+await flush();
+fire(itemOf('丁'), 'click');
+await flush();
+check('v140: {{char}}/{{user}} 展开', ta.value, '甲：“”\n林澈对阿宁说：“”');
+
+// 删除丙 → 撤销条 → 撤销恢复原位
+fire(doc.body, 'keydown', { key: 'p', altKey: true });
+await flush();
+fire(itemOf('丙').querySelector('[data-act="del"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '删除'), 'click');
+await flush();
+check('v140: 删除后剩三条', titles(), ['乙', '甲', '丁']);
+check('v140: 撤销条出现', panel.querySelector('.rpt-undo').classList.contains('rpt-collapsed'), false);
+fire(panel.querySelector('[data-act="undoDelete"]'), 'click');
+await flush();
+check('v140: 撤销恢复原位', titles(), ['乙', '甲', '丙', '丁']);
+
+// 立即备份 → 删丙 → 从备份恢复
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '立即备份'), 'click');
+await flush();
+check('v140: 备份文件已上传', 'penguin-cue-card-backup.json' in tavernFiles, true);
+const backupData = JSON.parse(tavernFiles['penguin-cue-card-backup.json']);
+check('v140: 备份含两池与标记', [backupData.__企鹅提词板备份__, backupData.global.length, backupData.card.length], [true, 4, 0]);
+check('v140: 备份文件名已记录', tables.global['企鹅提词板'].settings.backupFileName, 'penguin-cue-card-backup.json');
+fire(btnByText(modalOf(doc), '取消'), 'click');
+await flush();
+
+fire(itemOf('丙').querySelector('[data-act="del"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '删除'), 'click');
+await flush();
+check('v140: 恢复前丙已删', titles().includes('丙'), false);
+
+fire(panel.querySelector('[data-act="settings"]'), 'click');
+await flush();
+fire(btnByText(modalOf(doc), '从备份恢复…'), 'click');
+await flush();
+check('v140: 恢复确认框', modalOf(doc).querySelector('h3').textContent, '从备份恢复');
+fire(btnByText(modalOf(doc), '确认恢复'), 'click');
+await flush();
+check('v140: 恢复后丙回来', titles(), ['乙', '甲', '丙', '丁']);
+check('v140: 恢复前另存了 prerestore', 'penguin-cue-card-backup-prerestore.json' in tavernFiles, true);
+
+// AI 辅助提取：白芷是 AI 新名字，默认不勾选；林澈/阿宁被排除
+fire(panel.querySelector('[data-act="import"]'), 'click');
+await flush();
+const mask = modalOf(doc);
+const aiBtn = mask.querySelectorAll('.rpt-btn').find((b) => b.textContent.includes('AI 辅助提取'));
+check('v140: AI 按钮出现（设置已开启）', !!aiBtn, true);
+fire(aiBtn, 'click');
+await flush();
+check('v140: AI 用静默生成', generateLog.length > 0 && generateLog[0].should_silence, true);
+const aiItems = mask.querySelectorAll('.rpt-check-item');
+const baizhi = aiItems.find((it) => it.querySelector('.rpt-check-name').textContent.startsWith('白芷'));
+check('v140: AI 新名字并入候选', !!baizhi, true);
+check('v140: AI 候选带 AI 标签', baizhi.querySelector('.rpt-check-name').textContent.includes('AI'), true);
+check('v140: AI 候选默认不勾选', baizhi.querySelector('input').checked, false);
+check('v140: AI 结果排除主角色与人设', aiItems.some((it) => {
+const n = it.querySelector('.rpt-check-name').textContent;
+return n.startsWith('林澈') || n.startsWith('阿宁');
+}), false);
+fire(btnByText(mask, '取消'), 'click');
+await flush();
+}
+
+/* ---------- 低版本环境：拒绝启动 ---------- */
+
+async function lowVersionScenario() {
+resetData();
+const origTavern = TavernHelper.getTavernVersion;
+const origHelper = TavernHelper.getTavernHelperVersion;
+TavernHelper.getTavernVersion = () => '1.17.0';
+TavernHelper.getTavernHelperVersion = () => '3.9.0';
+scriptButtons = null;
+try {
+const { sandbox, doc } = makeSandbox();
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox, { filename: '企鹅提词板.js' });
+await flush();
+check('低版本: 不注册脚本按钮', scriptButtons, null);
+check('低版本: 不建面板', doc.getElementById('rpt-panel'), null);
+} finally {
+TavernHelper.getTavernVersion = origTavern;
+TavernHelper.getTavernHelperVersion = origHelper;
+}
+}
+
 function report() {
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
 if (fail) {
@@ -682,6 +879,8 @@ main()
 .then(copyLogsScenario)
 .then(importJsonScenario)
 .then(legacyKeyScenario)
+.then(v140Scenario)
+.then(lowVersionScenario)
 .then(report)
 .catch((e) => {
 console.error('测试驱动出错：', e && e.stack? e.stack: e);
