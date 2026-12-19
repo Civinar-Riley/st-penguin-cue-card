@@ -306,14 +306,22 @@ uploadLog.push({ filename, text });
 // 实机返回值是带目录的路径（2026-12-19 实机确认），不是裸文件名
 return '/user/files/' + filename;
 },
-getTavernFile: async (filename) => {
-if (!(filename in tavernFiles)) return { ok: false, status: 404, json: async () => { throw new Error('not found'); } };
+getTavernFile: async (path) => {
+// 实机口径（2026-12-19 本地酒馆实测）：就是 fetch(path)，裸文件名 404，
+// 必须传 /user/files/<文件名>
+const m = String(path).match(/^\/user\/files\/([^/]+)$/);
+const filename = m ? m[1] : null;
+if (!filename || !(filename in tavernFiles)) return { ok: false, status: 404, json: async () => { throw new Error('not found'); } };
 const text = tavernFiles[filename];
 return { ok: true, status: 200, json: async () => JSON.parse(text), text: async () => text };
 },
 deleteTavernFile: async (filename) => {
-const had = filename in tavernFiles;
-delete tavernFiles[filename];
+// 实机口径：酒馆助手拼 /users/files/<文件名>，存档目录是 user/files（单数），
+// 裸文件名被服务端 Invalid path 拒绝；../../user/files/<文件名> 归一化后可通
+const m = String(filename).match(/^\.\.\/\.\.\/user\/files\/([^/]+)$/);
+if (!m) throw new Error('Invalid path');
+const had = m[1] in tavernFiles;
+delete tavernFiles[m[1]];
 return had;
 },
 generateRaw: async (config) => {
