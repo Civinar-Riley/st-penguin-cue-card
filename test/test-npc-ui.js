@@ -325,6 +325,9 @@ const tavernFiles = {};
 const uploadLog = [];
 const generateLog = [];
 
+/** 已启动的假酒馆沙箱；下一个场景开新面板前统一卸载，模拟真实页面 pagehide */
+const bootedSandboxes = [];
+
 function makeSandbox() {
 const doc = makeDoc();
 const sandbox = {
@@ -354,7 +357,18 @@ sandbox.$ = (arg) => {
 if (typeof arg === 'function') { arg(); return undefined;}
 return { on() {}, off() {}};
 };
+bootedSandboxes.push(sandbox);
 return { sandbox, doc};
+}
+
+/** 卸载上一个场景的实例：清计时器，防旧实例的自动备份定时器在后续场景写共享假数据 */
+function disposeBootedSandboxes() {
+for (const sb of bootedSandboxes.splice(0)) {
+try {
+if (typeof sb.__RPT_PAGEHIDE_HANDLER__ === 'function') sb.__RPT_PAGEHIDE_HANDLER__();
+else if (sb.__RPT_ACTIVE_TOKEN__ && typeof sb.__RPT_ACTIVE_TOKEN__.dispose === 'function') sb.__RPT_ACTIVE_TOKEN__.dispose();
+} catch (e) { /* 清理失败不影响后续断言 */ }
+}
 }
 
 /* ---------- 驱动流程 ---------- */
@@ -499,6 +513,7 @@ saves.length = 0;
 
 /** 起一个全新的假酒馆并打开面板；beforeRun 用来在脚本启动前改沙箱里的东西 */
 async function bootPanel(beforeRun) {
+disposeBootedSandboxes();
 const { sandbox, doc} = makeSandbox();
 if (beforeRun) beforeRun({ sandbox, doc});
 vm.createContext(sandbox);
