@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, normalizeBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -580,6 +580,27 @@ check('默认内容: 转义后注入字面量',
   check('备份名: 路径拒绝', F.validBackupFileName('../x.json'), false);
   check('备份名: 只认本脚本命名', [F.isOwnBackupFileName('penguin-cue-card-backup-1.json'),
     F.isOwnBackupFileName('other.json')], [true, false]);
+  // v1.4.5 实机：uploadTavernFile 返回 /user/files/<文件名> 路径而非裸文件名
+  check('v1.4.5备份名: 实机路径剥成裸文件名',
+    F.normalizeBackupFileName('/user/files/penguin-cue-card-backup.json'),
+    'penguin-cue-card-backup.json');
+  check('v1.4.5备份名: users/files 前缀同样剥',
+    F.normalizeBackupFileName('users/files/penguin-cue-card-backup-prerestore.json'),
+    'penguin-cue-card-backup-prerestore.json');
+  check('v1.4.5备份名: 裸文件名原样',
+    F.normalizeBackupFileName('penguin-cue-card-backup.json'),
+    'penguin-cue-card-backup.json');
+  check('v1.4.5备份名: 未知目录路径拒绝',
+    F.normalizeBackupFileName('/etc/penguin-cue-card-backup.json'), '');
+  check('v1.4.5备份名: files 下再嵌子目录拒绝',
+    F.normalizeBackupFileName('/user/files/sub/penguin-cue-card-backup.json'), '');
+  check('v1.4.5备份名: 穿越路径拒绝',
+    F.normalizeBackupFileName('../penguin-cue-card-backup.json'), '');
+  check('v1.4.5备份名: 非字符串拒绝',
+    [F.normalizeBackupFileName(undefined), F.normalizeBackupFileName({ ok: true })], ['', '']);
+  check('v1.4.5设置: 带路径的 backupFileName 归一化落盘',
+    F.sanitizeSettings({ backupFileName: '/user/files/penguin-cue-card-backup.json' }).backupFileName,
+    'penguin-cue-card-backup.json');
 }
 {
   const entries = [{ id: 'a', title: '甲' }, { id: 'a', title: '乙' }, { id: 'b', title: '丙' }];

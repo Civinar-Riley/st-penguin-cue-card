@@ -26,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.4';
+  const SCRIPT_VERSION = '1.4.5';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -781,6 +781,19 @@
   function isOwnBackupFileName(name) {
     return validBackupFileName(name)
       && /^penguin-cue-card-backup(?:[-_ .][A-Za-z0-9._ ()-]+)?\.json$/i.test(name);
+  }
+
+  /**
+   * uploadTavernFile 的实机返回值不是裸文件名，而是带目录的路径
+   * （如 /user/files/penguin-cue-card-backup.json，2026-12-19 实机确认）；
+   * get/delete 按裸文件名调用。只接受已知的 user(s)/files 前缀并剥成
+   * 裸文件名，其余带路径的一律返回 ''（按非法处理，不放宽路径注入面）。
+   */
+  function normalizeBackupFileName(name) {
+    if (typeof name !== 'string') return '';
+    const m = name.match(/^(?:[\\/]?users?[\\/]files[\\/])?([^\\/]+)$/i);
+    if (!m) return '';
+    return validBackupFileName(m[1]) ? m[1] : '';
   }
 
   /**
@@ -1977,7 +1990,8 @@
     for (const k of ['autoCloseAfterInject', 'showFloatingBall', 'autoBackup', 'aiNpcExtract']) {
       if (typeof src[k] === 'boolean') s[k] = src[k];
     }
-    if (validBackupFileName(src.backupFileName)) s.backupFileName = src.backupFileName;
+    const normalizedBackupName = normalizeBackupFileName(src.backupFileName);
+    if (normalizedBackupName) s.backupFileName = normalizedBackupName;
     else if (src.backupFileName === '') s.backupFileName = '';
     const now = Date.now();
     // 时钟回拨时未来备份时间夹到 now，不清零（清零会假报「还没有备份过」）
@@ -6705,13 +6719,14 @@
         }
         const base64 = utf8ToBase64(payloadText);
         const actual = await callWithTimeout(G('uploadTavernFile'), [BACKUP_FILENAME, base64], 30000, 'uploadTavernFile');
-        // 返回非字符串/非法文件名一律按失败处理：不删旧文件、不更新 lastBackupAt
-        if (typeof actual !== 'string' || !isOwnBackupFileName(actual)) {
+        // 实机返回 /user/files/<文件名> 路径，剥成裸文件名再校验；
+        // 非字符串/非法文件名仍一律按失败处理：不删旧文件、不更新 lastBackupAt
+        const actualName = normalizeBackupFileName(actual);
+        if (!actualName || !isOwnBackupFileName(actualName)) {
           logError(`uploadTavernFile 返回值不合法（${actual && typeof actual === 'object' ? JSON.stringify(actual) : String(actual)}），按备份失败处理，未删旧文件`);
           if (!silent) toast('备份失败：服务器未返回合法文件名，旧备份保留', 'error');
           return false;
         }
-        const actualName = actual;
         if (disposed || generation !== backupGeneration) {
           logWarn('备份上传完成时恢复已开始，旧上传不更新设置、不删文件');
           return false;
@@ -6898,9 +6913,10 @@
       const preName = prerestoreProtected
         ? `penguin-cue-card-backup-prerestore-${Date.now()}.json`
         : BACKUP_PRERESTORE_FILENAME;
-      const preActual = await callWithTimeout(fnUpload,
+      const preActualRaw = await callWithTimeout(fnUpload,
         [preName, utf8ToBase64(JSON.stringify(prePayload))], 30000, 'uploadTavernFile');
-      if (typeof preActual !== 'string' || !isOwnBackupFileName(preActual)) {
+      const preActual = normalizeBackupFileName(preActualRaw);
+      if (!preActual || !isOwnBackupFileName(preActual)) {
         throw new Error('uploadTavernFile 未返回合法文件名，另存未确认成功');
       }
       prerestoreProtected = true;

@@ -303,7 +303,8 @@ uploadTavernFile: async (filename, base64) => {
 const text = Buffer.from(base64, 'base64').toString('utf8');
 tavernFiles[filename] = text;
 uploadLog.push({ filename, text });
-return filename;
+// 实机返回值是带目录的路径（2026-12-19 实机确认），不是裸文件名
+return '/user/files/' + filename;
 },
 getTavernFile: async (filename) => {
 if (!(filename in tavernFiles)) return { ok: false, status: 404, json: async () => { throw new Error('not found'); } };
@@ -968,7 +969,7 @@ const finish = (resolve) => {
 const text = Buffer.from(base64, 'base64').toString('utf8');
 tavernFiles[filename] = text;
 uploadLog.push({ filename, text });
-resolve(filename);
+resolve('/user/files/' + filename);
 };
 if (!firstUpload) return new Promise((resolve) => finish(resolve));
 firstUpload = false;
