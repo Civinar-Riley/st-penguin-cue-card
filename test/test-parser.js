@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -503,7 +503,7 @@ check('快捷键: 按住连发不命中', F.matchHotkey({ key: 'p', altKey: true
 check('base64: 落单代理按 U+FFFD 编码',
   F.utf8ToBase64('a\ud800b'), Buffer.from('a\ufffdb', 'utf8').toString('base64'));
 check('兼容: 负数次数夹回 0', F.normalizeEntry({ useCount: -5 }).useCount, 0);
-check('兼容: 离谱时间戳清零', F.normalizeEntry({ lastUsedAt: 1e20 }).lastUsedAt, 0);
+check('兼容: 离谱 lastUsedAt 夹到 now 不清零', Math.abs(F.normalizeEntry({ lastUsedAt: 1e20 }).lastUsedAt - Date.now()) < 5000, true);
 check('兼容: 超长分组名截断', F.normalizeEntry({ group: '组'.repeat(80) }).group.length, 30);
 check('备份: 普通导出 JSON 无导入记录时返回 null 不清记录',
   F.parseBackupPayload({ __企鹅提词板__: true, global: [], card: [] }).importedWorldbookEntries, null);
@@ -547,7 +547,7 @@ check('默认内容: 转义后注入字面量',
   check('设置: 字符串 false 不算布尔', s.autoCloseAfterInject, true);
   check('设置: 字符串 true 不开启 AI', s.aiNpcExtract, false);
   check('设置: 原型不被 __proto__ 污染', !('polluted' in s) && Object.getPrototypeOf(s) !== null, true);
-  check('设置: lastBackupAt 上限', s.lastBackupAt, 0);
+  check('设置: lastBackupAt 未来夹到 now 不清零', Math.abs(s.lastBackupAt - Date.now()) < 5000, true);
   check('设置: 位置只留 xy', s.ballPosition, { x: 1, y: 2 });
   check('设置: 危险备份名拒绝', s.backupFileName, '');
   check('设置: 合法枚举保留', s.injectMode, 'cursor');
@@ -780,6 +780,228 @@ check('v143分组: 比较键归一', F.entryGroups([{ group: 'NPC' }, { group: '
   const san = F.sanitizeImportedWorldbookEntries({ 书: ['徐渭', '徐\u200b渭', '沈砚'] });
   check('v143世界书已导入: 比较键去重保首个', san, { 书: ['徐渭', '沈砚'] });
 }
+
+/* ---------- v1.4.4 第四轮：纯函数与存活变异回归 ---------- */
+{
+  // compareKey 不折全角（去重口径），searchKey 折全角（搜索口径）
+  check('v145键: compareKey 与 searchKey 统一 NFKC（全角=半角，有意变更）', F.compareKey('Ａｌｉｃｅ') === F.compareKey('Alice'), true);
+  check('v144键: searchKey 全角=半角', F.searchKey('Ａｌｉｃｅ'), F.searchKey('Alice'));
+  check('v144标记: |a|b', F.parseContent('|a|b'), { text: 'a|b', cursor: 0 });
+  check('v144条目: pinned 字符串 false', F.normalizeEntry({ pinned: 'false' }).pinned, false);
+  check('v144条目: pinned 数字 1', F.normalizeEntry({ pinned: 1 }).pinned, false);
+  // 光标恰在占位符起点：展开不推动光标；missing 去重
+  const atStart = F.expandPlaceholders('{{char}}：“”', 0, { char: '徐渭' });
+  check('v144占位符: 光标在起点不移', [atStart.text, atStart.cursor], ['徐渭：“”', 0]);
+  check('v144占位符: missing 去重',
+    F.expandPlaceholders('{{char}}与{{char}}和{{user}}', 99, {}).missing, ['char', 'user']);
+  // AI 名字上限恰好 50；围栏段优先于围栏外竞争数组
+  const names51 = Array.from({ length: 51 }, (_, i) => '甲' + String.fromCharCode(0x4e00 + i));
+  check('v144AI: 51 个恰好截 50', F.parseAiNpcNames(JSON.stringify(names51)).length, 50);
+  check('v144AI: 围栏段优先竞争',
+    F.parseAiNpcNames('["甲某","乙某"]\n```json\n["徐渭","沈砚"]\n```'), ['徐渭', '沈砚']);
+  // merge 别名保留 8 个
+  const manyAliases = F.mergeNpcCandidates([{
+    name: '徐渭', score: 6, sources: ['chat'],
+    aliases: ['渭一', '渭二', '渭三', '渭四', '渭五', '渭六', '渭七', '渭八', '渭九', '渭十'],
+  }], {});
+  check('v144合并: 别名保留 8', manyAliases.candidates[0].aliases.length, 8);
+  check('v144描述: count=1 无出现1次', F.npcDesc({ name: '沈砚', count: 1 }).includes('出现1次'), false);
+  check('v144备份名: a..json 拒绝', F.validBackupFileName('a..json'), false);
+  const unknown = F.parseImportPayload({
+    global: [], u1: 1, u2: 2, u3: 3, u4: 4, u5: 5, u6: 6, u7: 7,
+  });
+  check('v144导入: 未知字段警告只列满 5 个',
+    unknown.warnings.filter((w) => w.includes('未知字段')).length, 1);
+  check('v144导入: 未知字段列名恰 5 个',
+    (unknown.warnings.find((w) => w.includes('未知字段')) || '').split('、').length, 5);
+  // 防重窗口边界（假时钟）：299ms 内算防重，300ms 不算，负差不算
+  check('v144窗口: 299ms 内', F.withinWindow(1000, 1299, 300), true);
+  check('v144窗口: 300ms 边界外', F.withinWindow(1000, 1300, 300), false);
+  check('v144窗口: 负差不封锁', F.withinWindow(2000, 1000, 300), false);
+  check('v144窗口: 撤销 6s 边界', [F.withinWindow(0, 5999, 6000), F.withinWindow(0, 6000, 6000)], [true, false]);
+  // base64 大文本往返精确
+  const bigAscii = 'a'.repeat(40000);
+  check('v144base64: 40000 字节往返',
+    Buffer.from(F.utf8ToBase64(bigAscii), 'base64').toString('utf8'), bigAscii);
+  const bigZh = '企鹅提词板'.repeat(4000);   // 20000 字
+  check('v144base64: 中文 20000 字往返',
+    Buffer.from(F.utf8ToBase64(bigZh), 'base64').toString('utf8'), bigZh);
+  // parseBackupPayload 先判非 null 再断言字段（防崩溃掩盖）
+  const bp = F.parseBackupPayload({
+    __企鹅提词板备份__: true, version: 1,
+    global: [{ title: '甲', content: 'x' }, { title: '长'.repeat(201), content: 'x', group: '组'.repeat(31) }],
+    card: [], settings: { autoBackup: false },
+  });
+  check('v144备份解析: 非 null', bp !== null, true);
+  check('v144备份解析: 超限计数', bp && bp.oversizedCount, 1);
+  check('v144备份解析: 分组截断计数', bp && bp.groupTruncatedCount, 1);
+  check('v144备份解析: 不丢条目（恢复流程再过滤）', bp && bp.global.length, 2);
+  // 分组截断幂等：截断后 trim，再规整不变
+  const g1 = F.normalizeEntry({ group: '组'.repeat(29) + ' 尾巴' }).group;
+  check('v144分组: 截断后无尾空白', g1.endsWith(' '), false);
+  check('v144分组: 截断幂等', F.normalizeEntry({ group: g1 }).group, g1);
+  // 标题分配器：超长基名截到上限、重名后缀留位且唯一
+  const allocLong = F.createTitleAllocator([]);
+  const t1 = allocLong('长'.repeat(250));
+  const t2 = allocLong('长'.repeat(250));
+  check('v144分配器: 超长截到 200', t1.length, 200);
+  check('v144分配器: 重名后缀不超 200 且不同', [t2.length <= 200, t2 !== t1], [true, true]);
+  // 粗体说话人不双计，与等价形式 count 一致
+  const bold = F.extractSpeakerNames('**徐渭**：“走吧。”');
+  const plain = F.extractSpeakerNames('徐渭：“走吧。”');
+  check('v144台词: 粗体不双计', bold.length && bold[0].count, 1);
+  check('v144台词: 粗体与普通 count 一致', bold[0].count, plain[0].count);
+  const bold2 = F.extractSpeakerNames('他推门进来。**徐渭**：“走吧。”');
+  check('v144台词: 叙事后粗体不双计', bold2.length && bold2[0].count, 1);
+  // 别名平局与输入顺序无关（localeCompare 定序）
+  const aliasA = F.mergeNpcCandidates([{ name: '徐渭', score: 6, sources: ['chat'], aliases: ['乙哥', '甲哥', '丙哥'] }], {});
+  const aliasB = F.mergeNpcCandidates([{ name: '徐渭', score: 6, sources: ['chat'], aliases: ['丙哥', '甲哥', '乙哥'] }], {});
+  check('v144别名: 平局定序与输入顺序无关',
+    aliasA.candidates[0].aliases, aliasB.candidates[0].aliases);
+  // AI 摘录：最新楼优先保留、预算不超、顺序恢复
+  const lines = Array.from({ length: 30 }, (_, i) => `第${i}楼` + '字'.repeat(1000));
+  const excerpt = F.buildAiExcerpt('开场白', lines);
+  check('v144摘录: 含最新楼', excerpt.includes('第29楼'), true);
+  check('v144摘录: 不含被挤掉的最旧楼', excerpt.includes('第0楼'), false);
+  check('v144摘录: 顺序恢复（28 在 29 前）',
+    excerpt.indexOf('第28楼') < excerpt.indexOf('第29楼'), true);
+  const hugeLatest = F.buildAiExcerpt('', ['旧楼', '新'.repeat(9000)]);
+  check('v144摘录: 最新单行超预算截该行保留', hugeLatest.includes('新'.repeat(100)), true);
+  // 时间戳夹取策略
+  const nowTs = Date.now();
+  const futureEntry = F.normalizeEntry({
+    createdAt: nowTs + 3600000, updatedAt: nowTs + 7200000, lastUsedAt: nowTs + 86400000 * 30,
+  });
+  check('v144时间: 一年内未来 createdAt 保留', futureEntry.createdAt, nowTs + 3600000);
+  check('v144时间: updatedAt>=createdAt', futureEntry.updatedAt >= futureEntry.createdAt, true);
+  check('v144时间: lastUsedAt 未来夹到 now', Math.abs(futureEntry.lastUsedAt - nowTs) < 5000, true);
+  const ancient = F.normalizeEntry({ createdAt: nowTs + 86400000 * 400 });
+  check('v144时间: 超一年未来 createdAt 回退 now', Math.abs(ancient.createdAt - nowTs) < 5000, true);
+  // 排序未来时间不霸占：两条都未来夹到 now 后保持原序
+  const sorted = F.sortEntries([
+    { title: '甲', lastUsedAt: nowTs + 86400000 * 10 },
+    { title: '乙', lastUsedAt: nowTs + 86400000 * 20 },
+  ], 'recent');
+  check('v144排序: 未来 lastUsedAt 不霸占', sorted.map((e) => e.title), ['甲', '乙']);
+  // utf8 字节数
+  check('v144字节: 中文 3 字节', F.utf8ByteLength('企鹅'), 6);
+  check('v144字节: emoji 4 字节', F.utf8ByteLength('🐧'), 4);
+  check('v144字节: 落单代理 3 字节', F.utf8ByteLength('a\ud800b'), 5);
+  check('v144字节: 空串', F.utf8ByteLength(''), 0);
+  // 日志截断省略标记
+  check('v144日志截断: 带省略号', F.truncateForLog('字'.repeat(600), 500).endsWith('…'), true);
+  check('v144日志截断: 短串原样', F.truncateForLog('短', 500), '短');
+  // backedUpAt 校验
+  check('v144备份时间: 非法为空', F.formatBackedUpAt('not-a-date'), '');
+  check('v144备份时间: 远未来为空',
+    F.formatBackedUpAt(new Date(nowTs + 86400000 * 30).toISOString()), '');
+  check('v144备份时间: 正常非空',
+    F.formatBackedUpAt(new Date(nowTs - 3600000).toISOString()).length > 0, true);
+  // 超限口径共享
+  check('v144超限: 标题超限', F.entryOversized({ title: '长'.repeat(201) }), true);
+  check('v144超限: 正常不超', F.entryOversized({ title: '甲', desc: '', content: 'x' }), false);
+  check('v144超限: 计数', F.countOversizedEntries([{ title: '甲' }, { title: '长'.repeat(201) }]), 1);
+  check('v144分组截断计数', F.countGroupTruncatedEntries([{ group: '组'.repeat(31) }, { group: '短' }]), 1);
+  // B8：折叠光标在字素簇内不替换整簇
+  const grapheme = 'e\u0301x';   // e + 组合符 = 一个字素簇（2 码元）
+  const collapsed = F.buildInjectedValue(grapheme, 1, 1, 'Y', 1, 'cursor');
+  check('v144字素: 折叠光标不吞组合符', collapsed.value, 'e\u0301Yx');
+  const selected = F.buildInjectedValue(grapheme, 0, 1, 'Y', 1, 'cursor');
+  check('v144字素: 非折叠选区仍吸附整簇', selected.value, 'Yx');
+}
+
+
+/* ---------- 第五轮回归 ---------- */
+{
+  // A2 变异契约钉住
+  check('v145契约: sliceSafe 落单代理原样', F.sliceSafe('\uD83D', 1), '\uD83D');
+  check('v145契约: clamp max<min 取 min', F.clamp(5, 10, 0), 10);
+  check('v145契约: filterByGroup undefined=全部',
+    F.filterByGroup([{ title: '甲', group: 'A' }, { title: '乙', group: '' }], undefined).length, 2);
+  // A1 NPC 负分
+  const wbScore = (name, content, keys) => {
+    const c = F.worldbookNpcCandidates([{ name, content, enabled: true, strategy: { keys: keys || [name] } }], '书');
+    return c.length ? c[0].score : null;
+  };
+  check('v145NPC: 青云宗弟子三千低分', wbScore('青云宗', '青云宗弟子三千，威震江湖。') < 0, true);
+  check('v145NPC: 临渊阁成员遍布低分', wbScore('临渊阁', '临渊阁成员遍布各地，消息灵通。') < 0, true);
+  check('v145NPC: 青云城住在低分', wbScore('青云城', '青云城，住在城里的人多以经商为生。') < 3, true);
+  check('v145NPC: 学府学生众多低分', wbScore('青云学府', '青云学府学生众多，藏书万卷。') < 3, true);
+  check('v145NPC: 逗号式负信号轻扣', wbScore('霜白剑', '霜白剑，神兵利器，商店有售。') < 3, true);
+  check('v145NPC: 非主语式负信号轻扣', wbScore('青云城', '大陆东部有一座青云城。') < 3, true);
+  check('v145NPC: 林晚帝国公主不误伤', wbScore('林晚', '林晚是帝国公主。') >= 3, true);
+  check('v145NPC: 沈砚王国骑士不误伤', wbScore('沈砚', '沈砚是王国骑士。') >= 3, true);
+  check('v145NPC: 柳娘商店老板娘不误伤', wbScore('柳娘', '柳娘是商店老板娘。') >= 3, true);
+  check('v145NPC: 有人物字段保自动勾选',
+    wbScore('林晚', '林晚是帝国公主。性格：骄矜。外貌：明艳。') >= 4, true);
+  check('v145NPC: 王大陆有人物字段对冲',
+    wbScore('王大陆', '王大陆，性格：沉稳。外貌：高大。') >= 4, true);
+  check('v145NPC: 李森林是猎户不误伤', wbScore('李森林', '李森林是猎户。') >= 3, true);
+  check('v145NPC: 英文组织低分',
+    wbScore('Shadow Guild', 'The Shadow Guild is a guild in the kingdom.', ['Shadow Guild']) < 3, true);
+  check('v145NPC: 英文人物不误伤',
+    wbScore('Alice', 'Alice is a knight of the kingdom. Personality: brave. Appearance: tall.', ['Alice']) >= 4, true);
+  const dbl = F.worldbookNpcCandidates([
+    { name: '沈砚/柳娘', content: '沈砚是帝国骑士。柳娘性格：爽利。', enabled: true, strategy: { keys: ['沈砚', '柳娘'] } },
+  ], '书');
+  check('v145NPC: 双人分段不双扣', dbl.every((c) => c.score >= 4), true);
+  const polluted = F.mergeNpcCandidates([
+    { name: '青云城', aliases: ['徐渭'], score: -1, sources: ['worldbook'], worldbook: '书', entryName: '青云城' },
+    { name: '徐渭', aliases: [], score: 5, count: 2, sources: ['chat'] },
+  ], {});
+  check('v145合并: 低分地点别名不污染真人', polluted.candidates.length, 2);
+  check('v145合并: 真人别名无地点',
+    polluted.candidates.find((c) => c.name === '徐渭').aliases.includes('青云城'), false);
+  // A3P4 顶层 keys / disable
+  const topKeys = F.worldbookNpcCandidates([
+    { name: '徐渭', content: '性格：孤僻。外貌：清瘦。', keys: ['徐渭', '渭哥'], disable: true },
+  ], '书');
+  check('v145世界书: 顶层 keys 兼容', topKeys[0].aliases.includes('渭哥'), true);
+  check('v145世界书: disable 兼容', topKeys[0].enabled, false);
+  check('v145世界书导入: disable 兼容',
+    F.worldbookCandidates([{ name: '甲', content: 'x', disable: true }], [], '')[0].enabled, false);
+  // B2 bidi / 搜索键 / 快捷键
+  check('v145bidi: 标题剥 LRM/ALM/206A',
+    F.normalizeEntry({ title: '甲\u200e乙\u061c丙\u206a丁' }).title, '甲乙丙丁');
+  check('v145bidi: 内容保留 LRM 剥 ALM',
+    F.normalizeEntry({ content: '甲\u200e乙\u061c丙' }).content, '甲\u200e乙丙');
+  check('v145bidi: 展开名剥不可见',
+    F.expandPlaceholders('{{char}}：“”', 9, { char: '徐\u202e渭' }).text, '徐渭：“”');
+  check('v145搜索: 阿拉伯元音可搜', F.searchKey('مُحَمَّد'), F.searchKey('محمد'));
+  check('v145搜索: 希伯来元音可搜', F.searchKey('שָׁלוֹם'), F.searchKey('שלום'));
+  check('v145搜索: 土耳其 İ', F.searchKey('İstanbul').includes('istanbul'), true);
+  check('v145快捷键: macOS Alt+P π/code',
+    F.matchHotkey({ key: 'π', code: 'KeyP', altKey: true }, 'alt+p'), true);
+  check('v145快捷键: Ctrl+Shift+. 放宽',
+    F.matchHotkey({ key: '>', code: 'Period', ctrlKey: true, shiftKey: true }, 'ctrl+.'), true);
+  // B2-23 粘贴解析
+  const paste = F.parsePasteNames('1. 徐渭\n2、沈砚\t柳娘,徐渭;赵六\n- 王五');
+  check('v145粘贴: 编号/tab/逗号/分号分隔', paste.names, ['徐渭', '沈砚', '柳娘', '赵六', '王五']);
+  check('v145粘贴: 重名去重报数', paste.duplicates, 1);
+  check('v145标题: tab 折叠为空格', F.normalizeEntry({ title: '甲\t乙' }).title, '甲 乙');
+  // B4-41 尾空白 O(n)
+  check('v145追加: 尾换行序列归一', F.buildInjectedValue('a \n  \n  ', 0, 0, 'b', 1, 'append').value, 'a\nb');
+  const t0 = Date.now();
+  const tailSpace = F.buildInjectedValue('a' + ' '.repeat(40000), 0, 0, 'b', 1, 'append');
+  check('v145追加: 40k 尾空格不回溯', Date.now() - t0 < 500 && tailSpace.value.endsWith(' \nb'), true);
+  // B4 上限/缓存/排序
+  const bigBackup = F.parseBackupPayload({
+    __企鹅提词板备份__: true,
+    global: Array.from({ length: 20001 }, (_, i) => ({ title: `条目${i}` })),
+    card: null,
+  });
+  check('v145备份: 条数上限截断报数', [bigBackup.global.length, bigBackup.truncatedCount], [20000, 1]);
+  check('v145导入记录: 名字截断',
+    Object.values(F.sanitizeImportedWorldbookEntries({ 书: ['名'.repeat(300)] }))[0][0].length, 200);
+  check('v145条目: id 截断', F.normalizeEntry({ id: 'x'.repeat(300), title: '甲' }).id.length, 200);
+  check('v145分组: numeric 排序',
+    F.entryGroups([{ group: '第10组' }, { group: '第2组' }]), ['第2组', '第10组']);
+  const cacheEntry = { title: '徐渭', desc: '', group: '' };
+  F.filterEntries([cacheEntry], '徐');
+  cacheEntry.title = '沈砚';
+  check('v145搜索缓存: 字段变更失效', F.filterEntries([cacheEntry], '沈').length, 1);
+}
+
 
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
 if (fail) {

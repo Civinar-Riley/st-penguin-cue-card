@@ -136,7 +136,9 @@ function makeEnv() {
   const state = {
     openModalEl: null, openModalToken: 0, openModalOnClose: null,
     openModalConfirmClose: null, modalStack: [], modalPrevFocus: null,
+    openModalBusy: false,
   };
+  const calls = { toast: [], logWarn: [], logError: [] };
   const sandbox = {
     doc,
     state,
@@ -144,6 +146,9 @@ function makeEnv() {
     MODAL_ID: 'rpt-modal',
     settings: { theme: 'dark' },
     TAG: '[test]',
+    toast: (msg, type) => calls.toast.push({ msg, type }),
+    logWarn: (msg) => calls.logWarn.push(msg),
+    logError: (msg) => calls.logError.push(msg),
     console,
     Object,
     Array,
@@ -159,10 +164,10 @@ function makeEnv() {
   };
   vm.createContext(sandbox);
   vm.runInContext(
-    `${elCode}\n${modalCode}\n;globalThis.__fns = { el, showModal, closeModal, closeAllModals, requestCloseModal, modalOpen, askConfirm, focusableNodes };`,
+    `${elCode}\n${modalCode}\n;globalThis.__fns = { el, showModal, closeModal, closeAllModals, requestCloseModal, modalOpen, askConfirm, focusableNodes, runModalBusy, setModalBusy };`,
     sandbox,
   );
-  return { doc, state, body, fns: sandbox.__fns };
+  return { doc, state, body, fns: sandbox.__fns, calls };
 }
 
 /** 让所有待处理的微任务和宏任务跑完 */
@@ -388,6 +393,7 @@ async function asyncTests() {
     check('遮罩: 弹窗存在', !!mask, true);
     if (mask) {
       mask.fire('mousedown', { type: 'mousedown', target: mask });
+      mask.fire('click', { type: 'click', target: mask });
       check('遮罩: 关闭算取消', await p, false);
     }
   }
@@ -512,12 +518,155 @@ async function v142ModalTests() {
   }
 }
 
+/* ---------- v1.4.4：busy 标记与回调异常 ---------- */
+
+async function v144ModalTests() {
+  // 异步按钮进行中：Esc(requestCloseModal) 与遮罩 mousedown 都不关闭；完成后可关
+  {
+    const { state, fns } = makeEnv();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    fns.showModal({
+      title: '导入',
+      buttons: [
+        { text: '取消' },
+        { text: '确认导入', primary: true, onClick: async () => { await gate; return false; } },
+      ],
+    });
+    clickModal(state, '确认导入');
+    await flush();
+    fns.requestCloseModal();
+    check('v144busy: 进行中 Esc 不关', fns.modalOpen(), true);
+    state.openModalEl.fire('mousedown', { target: state.openModalEl });
+    check('v144busy: 进行中遮罩不关', fns.modalOpen(), true);
+    release();
+    await flush(); await flush();
+    fns.requestCloseModal();
+    check('v144busy: 完成后可关', fns.modalOpen(), false);
+  }
+  // 弹窗内 mousedown 不关闭，mask 本身 mousedown 关闭
+  {
+    const { state, fns } = makeEnv();
+    fns.showModal({ title: '普通', buttons: [{ text: '取消' }] });
+    const box = state.openModalEl.find((n) => n.attrs && n.attrs.role === 'dialog');
+    state.openModalEl.fire('mousedown', { target: box });
+    check('v144遮罩: 弹窗内 mousedown 不关', fns.modalOpen(), true);
+    state.openModalEl.fire('mousedown', { target: state.openModalEl });
+    state.openModalEl.fire('click', { target: state.openModalEl });
+    check('v145遮罩: mask 按下松手关闭（原 mousedown 即关已改）', fns.modalOpen(), false);
+  }
+  // 按钮回调抛错：toast error + 弹窗保留
+  {
+    const { state, fns, calls } = makeEnv();
+    fns.showModal({
+      title: '会抛错',
+      buttons: [
+        { text: '取消' },
+        { text: '确定', primary: true, onClick: () => { throw new Error('boom'); } },
+      ],
+    });
+    clickModal(state, '确定');
+    await flush(); await flush();
+    check('v144异常: 按钮抛错有 toast error',
+      calls.toast.some((t) => t.type === 'error'), true);
+    check('v144异常: 按钮抛错弹窗保留', fns.modalOpen(), true);
+    fns.closeModal();
+  }
+  // confirmClose 抛错：按需确认处理（弹放弃确认）+ logWarn
+  {
+    const { state, fns, calls } = makeEnv();
+    fns.showModal({
+      title: '编辑',
+      confirmClose: () => { throw new Error('dirty check boom'); },
+      buttons: [{ text: '取消' }],
+    });
+    clickModal(state, '取消');
+    await flush();
+    check('v144异常: confirmClose 抛错弹放弃确认', modalInfo(state).title, '放弃未保存的修改？');
+    check('v144异常: confirmClose 抛错记 logWarn', calls.logWarn.length > 0, true);
+    clickModal(state, '放弃修改');
+    await flush();
+    check('v144异常: 放弃后关闭', fns.modalOpen(), false);
+  }
+  // onClose 抛错：只记 warn，不中断关闭
+  {
+    const { state, fns, calls } = makeEnv();
+    fns.showModal({
+      title: 'X', buttons: [{ text: '确定' }],
+      onClose: () => { throw new Error('onclose boom'); },
+    });
+    fns.closeModal();
+    check('v144异常: onClose 抛错仍关闭', fns.modalOpen(), false);
+    check('v144异常: onClose 抛错记 logWarn', calls.logWarn.length > 0, true);
+  }
+  // 压栈 busy 恢复：下层 busy 时打开确认层，确认层可关，回到下层仍 busy
+  {
+    const { state, fns } = makeEnv();
+    fns.showModal({ title: '下层', buttons: [{ text: '取消' }] });
+    const lowerToken = state.openModalToken;
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const busyPromise = fns.runModalBusy(lowerToken, async () => { await gate; });
+    await flush();
+    const confirmPromise = fns.askConfirm('确认？', '继续吗？', { stack: true });
+    await flush();
+    check('v144busy压栈: 确认层在顶', modalInfo(state).title, '确认？');
+    clickModal(state, '取消');
+    await flush();
+    check('v144busy压栈: 确认层可关回下层', modalInfo(state).title, '下层');
+    fns.requestCloseModal();
+    check('v144busy压栈: 回下层仍 busy 不关', fns.modalOpen(), true);
+    release();
+    await busyPromise;
+    await confirmPromise;
+    fns.requestCloseModal();
+    check('v144busy压栈: busy 结束后可关', fns.modalOpen(), false);
+  }
+}
+
+
+
+async function v145ModalTests() {
+  // busy 计数：两个并发动作先完成者不提前解除
+  const { state, fns } = makeEnv();
+  fns.showModal({ title: '并发', buttons: [{ text: '取消' }] });
+  const token = state.openModalToken;
+  let release1; let release2;
+  const g1 = new Promise((r) => { release1 = r; });
+  const g2 = new Promise((r) => { release2 = r; });
+  const p1 = fns.runModalBusy(token, async () => { await g1; });
+  const p2 = fns.runModalBusy(token, async () => { await g2; });
+  await flush();
+  release1();
+  await p1;
+  check('v145busy计数: 先完成不解除', state.openModalBusy, true);
+  fns.requestCloseModal();
+  check('v145busy计数: 仍 busy 不关', fns.modalOpen(), true);
+  release2();
+  await p2;
+  check('v145busy计数: 全部完成解除', state.openModalBusy, false);
+  fns.requestCloseModal();
+  check('v145busy计数: 解除后可关', fns.modalOpen(), false);
+  // 遮罩按下/松手同在遮罩才关
+  const env2 = makeEnv();
+  env2.fns.showModal({ title: '遮罩', buttons: [{ text: '取消' }] });
+  const mask = env2.state.openModalEl;
+  mask.fire('mousedown', { type: 'mousedown', target: mask.children[0] });
+  mask.fire('click', { type: 'click', target: mask });
+  check('v145遮罩: 按下在框内松手遮罩不关', env2.fns.modalOpen(), true);
+  mask.fire('mousedown', { type: 'mousedown', target: mask });
+  mask.fire('click', { type: 'click', target: mask });
+  check('v145遮罩: 按下松手都在遮罩才关', env2.fns.modalOpen(), false);
+}
+
 /* ---------- 入口 ---------- */
 
 (async () => {
   syncTests();
   await asyncTests();
   await v142ModalTests();
+  await v144ModalTests();
+  await v145ModalTests();
 
   console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
   if (fail) {

@@ -204,6 +204,26 @@ check('JS: esc 死代码已删', /function esc\(/.test(jsCode), false);
   check('JS: el style 字面量有样本', styles.length > 3, true);
 }
 
+
+/* ---------- 检查 8：第五轮 CSS ---------- */
+check('CSS: coarse 输入框 16px', /@media \(pointer: coarse\)[\s\S]*?font-size: 16px/.test(css), true);
+check('CSS: coarse 操作常显', /\(pointer: coarse\)[\s\S]*?\.rpt-item-actions \{ opacity: 1; pointer-events: auto; \}/.test(css), true);
+check('CSS: 置顶操作可点', /\.rpt-item\.rpt-pinned \.rpt-item-actions \{ opacity: 1; pointer-events: auto; \}/.test(css), true);
+check('CSS: 遮罩 overscroll/touch-action', /\.rpt-modal-mask \{[^}]*overscroll-behavior: contain; touch-action: none;/.test(css), true);
+check('CSS: check-list dvh 上限', /max-height: min\(320px, 40dvh\)/.test(css), true);
+check('CSS: row/tabs 可换行', /\.rpt-modal \.rpt-row \{[^}]*flex-wrap: wrap;/.test(css)
+  && /\.rpt-modal \.rpt-tabs \{[^}]*flex-wrap: wrap;/.test(css), true);
+check('CSS: 描述/预览 bidi plaintext', /\.rpt-item-desc \{[^}]*unicode-bidi: plaintext;/.test(css)
+  && /\.rpt-modal \.rpt-preview \{[^}]*unicode-bidi: plaintext;/.test(css), true);
+check('CSS: visualViewport 变量', css.includes('var(--rpt-vvh'), true);
+check('JS: 输入框统一属性', jsCode.includes("setAttribute('autocomplete', 'off')")
+  && jsCode.includes("setAttribute('dir', 'auto')"), true);
+check('JS: 无 maxlength 静默截断', jsCode.includes('maxlength'), false);
+check('JS: resize 不落盘', !/resizeTimer[\s\S]{0,400}persistSettingsChange/.test(jsCode), true);
+check('JS: 写入熔断', jsCode.includes('writeBroken'), true);
+check('JS: init 门闩', jsCode.includes('initStarted'), true);
+check('JS: 假成功判定', jsCode.includes('isFailureResult'), true);
+
 /* ---------- 汇总 ---------- */
 
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);

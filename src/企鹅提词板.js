@@ -19,14 +19,14 @@
  * 置顶/最近/频率排序、分组筛选、{{char}}/{{user}} 占位符展开、删除撤销、
  * 可选的 AI 辅助 NPC 提取（默认关）。
  *
- * 版本要求：SillyTavern 1.18+ / 酒馆助手 4.x+
+ * 版本要求：SillyTavern 1.18+ / 酒馆助手 4.0.0+
  */
 (() => {
   'use strict';
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.3';
+  const SCRIPT_VERSION = '1.4.4';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -128,20 +128,26 @@
   }
 
   // 控制符 / bidi 控制符 / 零宽字符：名字与标题里剥掉（保留 ZWNJ/ZWJ，波斯语与 emoji 合法）
-  const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
-  const INVISIBLE_CONTENT_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
+  // 标题/名字口径剥 LRM/RLM 与阿拉伯字母标记；内容口径保留 LRM/RLM（正文方向标记合法）
+  const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2060\u206a-\u206f\ufeff\u202a-\u202e\u2066-\u2069]/g;
+  const INVISIBLE_CONTENT_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b\u2060\u206a-\u206f\ufeff\u202a-\u202e\u2066-\u2069]/g;
   function stripInvisible(str, keepNewlineTab) {
     return String(str == null ? '' : str).replace(keepNewlineTab ? INVISIBLE_CONTENT_RE : INVISIBLE_RE, '');
   }
-  /** 比较键：NFC + 剥不可见字符 + 折叠内部空白 + case-fold（显示名保留原文） */
+  /** 比较键：NFKC + 剥不可见字符 + 折叠内部空白 + case-fold（与搜索键统一兼容折叠，显示名保留原文） */
   function compareKey(str) {
-    return stripInvisible(String(str == null ? '' : str).normalize('NFC'))
+    return stripInvisible(String(str == null ? '' : str).normalize('NFKC'))
       .replace(/\s+/g, ' ').trim().toLowerCase();
   }
-  /** 搜索键：在比较键基础上再做 NFKC 全角折叠（只用于搜索，不用于去重） */
+  /**
+   * 搜索键：NFKC 全角折叠 + 剥组合变音（拉丁重音、希伯来/阿拉伯元音标记），
+   * 土耳其 İ 小写后是 i+组合点、ı 折 i，无变音输入也能搜到。只用于搜索，不用于去重。
+   */
   function searchKey(str) {
     return stripInvisible(String(str == null ? '' : str).normalize('NFKC'))
-      .replace(/[\u200c\u200d]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+      .replace(/[\u200c\u200d]/g, '').replace(/\s+/g, ' ').trim().toLowerCase()
+      .replace(/ı/g, 'i')
+      .replace(/[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1-\u05c2\u05c4-\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06dc\u06df-\u06e4\u06e7-\u06e8\u06ea-\u06ed]/g, '');
   }
   let graphemeSegmenter = null;
   let graphemeSegmenterTried = false;
@@ -285,10 +291,14 @@
     } else if (mode === 'cursor') {
       const rawS = Number(selStart);
       const rawE = Number(selEnd);
-      const s = snapGraphemeBoundaryBack(old,
-        clamp(Number.isFinite(rawS) ? Math.floor(rawS) : old.length, 0, old.length));
-      const e = snapGraphemeBoundary(old,
-        clamp(Number.isFinite(rawE) ? Math.floor(rawE) : old.length, s, old.length));
+      const clampedS = clamp(Number.isFinite(rawS) ? Math.floor(rawS) : old.length, 0, old.length);
+      const clampedE = clamp(Number.isFinite(rawE) ? Math.floor(rawE) : old.length, 0, old.length);
+      // 折叠光标落在字素簇内部时只吸附到一侧（簇尾），不能把选区扩展成整个字素再替换掉
+      const collapsed = clampedS === clampedE;
+      const s = collapsed
+        ? snapGraphemeBoundary(old, clampedS)
+        : snapGraphemeBoundaryBack(old, clampedS);
+      const e = collapsed ? s : snapGraphemeBoundary(old, clamp(clampedE, s, old.length));
       next = old.slice(0, s) + text + old.slice(e);
       base = s;
     } else {
@@ -307,7 +317,19 @@
       } else {
         const sep = typeof separator === 'string' && separator ? separator : '\n';
         if (sep === '\n') {
-          const normalized = old.replace(/(?:[ \t]*\n)+[ \t]*$/, '\n');
+          // 尾随换行序列归一手写尾扫 O(n)：正则 (?:[ \t]*\n)+[ \t]*$ 在
+          // 数万尾空格上二次回溯（40k 空格约 1.3s），语义等价地从尾部扫
+          let tail = old.length;
+          while (tail > 0 && (old[tail - 1] === ' ' || old[tail - 1] === '\t')) tail--;
+          let normalized = old;
+          if (tail > 0 && old[tail - 1] === '\n') {
+            for (;;) {
+              while (tail > 0 && old[tail - 1] === '\n') tail--;
+              while (tail > 0 && (old[tail - 1] === ' ' || old[tail - 1] === '\t')) tail--;
+              if (!(tail > 0 && old[tail - 1] === '\n')) break;
+            }
+            normalized = old.slice(0, tail) + '\n';
+          }
           if (normalized.endsWith('\n')) {
             next = normalized + text;
             base = normalized.length;
@@ -365,24 +387,34 @@
     return Object.keys(out).length ? out : null;
   }
 
-  /** 把任意来源的数据规整成合法条目 */
+  /**
+   * 把任意来源的数据规整成合法条目。
+   * 时间戳夹取策略（时钟回拨时自洽、不破坏性清零）：
+   *   - lastUsedAt 未来时间夹到 now（不清零，排序另有 min 夹取防未来霸占）；
+   *   - createdAt/updatedAt 一年内的未来值原样保留——那多半是回拨前写下的真实时刻，
+   *     改成回拨后的 now 是伪造；离谱到一年外才按脏数据回退 now；
+   *   - updatedAt 不早于 createdAt。
+   */
   function normalizeEntry(raw) {
     const r = raw && typeof raw === 'object' ? raw : {};
     const now = Date.now();
+    const saneStamp = (v) => (Number.isFinite(v) && v > 0 && v <= now + 366 * 86400000 ? v : null);
+    const createdAt = saneStamp(r.createdAt) == null ? now : saneStamp(r.createdAt);
+    const updatedRaw = saneStamp(r.updatedAt);
     return {
-      id: typeof r.id === 'string' && r.id ? r.id : newId(),
-      title: typeof r.title === 'string' ? stripInvisible(r.title) : '',
-      desc: typeof r.desc === 'string' ? stripInvisible(r.desc) : '',
+      id: typeof r.id === 'string' && r.id ? sliceSafe(stripInvisible(r.id), 200) || newId() : newId(),
+      title: typeof r.title === 'string' ? stripInvisible(r.title.replace(/\t/g, ' ')) : '',
+      desc: typeof r.desc === 'string' ? stripInvisible(r.desc.replace(/\t/g, ' ')) : '',
       content: typeof r.content === 'string' ? stripInvisible(r.content, true) : '',
-      // 脏数据兜底：负数/小数次数、未来到离谱的时间戳都会让排序失真，一律夹回合理范围
       useCount: Number.isFinite(r.useCount) ? Math.min(1000000000, Math.max(0, Math.floor(r.useCount))) : 0,
-      lastUsedAt: Number.isFinite(r.lastUsedAt) && r.lastUsedAt > 0 && r.lastUsedAt <= now + 86400000
-        ? r.lastUsedAt : 0,
-      // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组；分组名截到 30 字防 chips 撑爆面板
+      lastUsedAt: Number.isFinite(r.lastUsedAt) && r.lastUsedAt > 0
+        ? Math.min(Math.floor(r.lastUsedAt), now) : 0,
+      // v1.4.0 新增字段，旧数据缺省为未置顶 / 未分组；分组名截到 30 字防 chips 撑爆面板。
+      // slice 后再 trim：截断点落在空格上时不留尾空格，保证规整幂等
       pinned: r.pinned === true,
-      group: typeof r.group === 'string' ? sliceSafe(stripInvisible(r.group).trim(), 30) : '',
-      createdAt: Number.isFinite(r.createdAt) && r.createdAt > 0 && r.createdAt <= now + 86400000 ? r.createdAt : now,
-      updatedAt: Number.isFinite(r.updatedAt) && r.updatedAt > 0 && r.updatedAt <= now + 86400000 ? r.updatedAt : now,
+      group: typeof r.group === 'string' ? sliceSafe(stripInvisible(r.group.replace(/\t/g, ' ')).trim(), 30).trim() : '',
+      createdAt,
+      updatedAt: Math.max(createdAt, updatedRaw == null ? now : updatedRaw),
       source: sanitizeEntrySource(r.source),
     };
   }
@@ -398,14 +430,25 @@
     return entries;
   }
 
+  // 搜索键缓存：大池每键不重算全池 searchKey；字段指纹变了自动失效
+  const entrySearchCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function entrySearchBlob(e) {
+    if (!e || typeof e !== 'object') return '';
+    const fp = `${e.title || ''}\u0000${e.desc || ''}\u0000${e.group || ''}`;
+    if (entrySearchCache) {
+      const hit = entrySearchCache.get(e);
+      if (hit && hit.fp === fp) return hit.blob;
+    }
+    const blob = searchKey(`${e.title || ''} ${e.desc || ''} ${e.group || ''}`);
+    if (entrySearchCache) entrySearchCache.set(e, { fp, blob });
+    return blob;
+  }
   /** 按关键词过滤条目（标题 + 描述 + 分组，忽略大小写） */
   function filterEntries(entries, keyword) {
     const kw = searchKey(keyword);
     const list = Array.isArray(entries) ? entries : [];
     if (!kw) return list.slice();
-    return list.filter((e) => searchKey(e && e.title).includes(kw)
-      || searchKey(e && e.desc).includes(kw)
-      || searchKey(e && e.group).includes(kw));
+    return list.filter((e) => entrySearchBlob(e).includes(kw));
   }
 
   /**
@@ -414,18 +457,20 @@
    * 同键时保持原序（稳定排序），不打乱用户已经习惯的位置。
    */
   function sortEntries(entries, mode) {
+    const now = Date.now();
+    const usedAt = (e) => Math.min((e && e.lastUsedAt) || 0, now);   // 未来时间不霸占最近排序
     const list = (Array.isArray(entries) ? entries : []).map((e, i) => ({ e, i }));
     list.sort((a, b) => {
       const pa = a.e && a.e.pinned ? 0 : 1;
       const pb = b.e && b.e.pinned ? 0 : 1;
       if (pa !== pb) return pa - pb;
       if (mode === 'recent') {
-        const d = ((b.e && b.e.lastUsedAt) || 0) - ((a.e && a.e.lastUsedAt) || 0);
+        const d = usedAt(b.e) - usedAt(a.e);
         if (d) return d;
       } else if (mode === 'frequent') {
         const d = ((b.e && b.e.useCount) || 0) - ((a.e && a.e.useCount) || 0);
         if (d) return d;
-        const d2 = ((b.e && b.e.lastUsedAt) || 0) - ((a.e && a.e.lastUsedAt) || 0);
+        const d2 = usedAt(b.e) - usedAt(a.e);
         if (d2) return d2;
       }
       return a.i - b.i;
@@ -440,11 +485,12 @@
       const g = e && typeof e.group === 'string' ? stripInvisible(e.group).trim() : '';
       if (g && !seen.has(compareKey(g))) seen.set(compareKey(g), g);
     }
-    return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh'));
+    return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh', { numeric: true }));
   }
 
   /**
-   * 按分组筛选。groupFilter: null=全部，''=未分组，其余=指定分组名。
+   * 按分组筛选。groupFilter: null/undefined=全部，''=未分组，其余=指定分组名。
+   * 契约：undefined 与 null 等价（调用方未设筛选时不误筛成未分组）。
    */
   function filterByGroup(entries, groupFilter) {
     const list = Array.isArray(entries) ? entries : [];
@@ -477,7 +523,7 @@
       const key = m[1].toLowerCase();
       const escaped = m[0].startsWith('\\');
       const value = escaped ? m[0].slice(1)
-        : (typeof map[key] === 'string' && map[key] ? map[key] : null);
+        : (typeof map[key] === 'string' && stripInvisible(map[key]) ? stripInvisible(map[key]) : null);
       if (value == null && !missing.includes(key)) missing.push(key);
       segs.push({
         start: m.index,
@@ -503,7 +549,10 @@
     return { text: out, cursor: snapGraphemeBoundary(out, cur), missing };
   }
 
-  /** 截断字符串但不切坏代理对（emoji 被切一半会变成乱码发给模型） */
+  /**
+   * 截断字符串但不切坏代理对（emoji 被切一半会变成乱码发给模型）。
+   * 契约：输入本身已是落单代理且未超长时原样返回（不修复既有损坏数据）。
+   */
   function sliceSafe(str, max) {
     const s = String(str == null ? '' : str);
     if (s.length <= max) return s;
@@ -617,14 +666,19 @@
     if (!event || !setting || setting === 'off') return false;
     if (event.repeat) return false;   // 按住不放的连发不算多次按键，免得面板开开关关闪烁
     const key = String(event.key == null ? '' : event.key).toLowerCase();
+    // macOS Alt+P 的 event.key 是 'π'，靠物理键 code 兜底；key/code 任一命中即可
+    const code = String(event.code == null ? '' : event.code);
+    const isP = key === 'p' || code === 'KeyP';
+    const isPeriod = key === '.' || code === 'Period';
     const alt = !!event.altKey;
     const ctrl = !!event.ctrlKey;
     const shift = !!event.shiftKey;
     const meta = !!event.metaKey;
     if (meta) return false;
-    if (setting === 'alt+p') return key === 'p' && alt && !ctrl && !shift;
-    if (setting === 'ctrl+shift+p') return key === 'p' && ctrl && shift && !alt;
-    if (setting === 'ctrl+.') return key === '.' && ctrl && !alt && !shift;
+    if (setting === 'alt+p') return isP && alt && !ctrl && !shift;
+    if (setting === 'ctrl+shift+p') return isP && ctrl && shift && !alt;
+    // Ctrl+. 放宽 Shift（部分布局 '.' 需 Shift 才打出；输入法冲突见设置文案）
+    if (setting === 'ctrl+.') return isPeriod && ctrl && !alt;
     return false;
   }
 
@@ -684,19 +738,23 @@
   function sanitizeImportedWorldbookEntries(raw) {
     const out = Object.create(null);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-    for (const k of Object.keys(raw)) {
+    // 总量上限防对抗数据撑爆存储：书名/条目名截 200 字，书数与总名数封顶（正常量级远够）
+    let total = 0;
+    for (const k of Object.keys(raw).slice(0, 1000)) {
       const v = raw[k];
       if (!Array.isArray(v)) continue;
       const names = [];
       const seen = new Set();
       for (const n of v) {
-        if (typeof n !== 'string' || !n) continue;
-        const key = compareKey(n);
-        if (seen.has(key)) continue;
+        if (typeof n !== 'string' || !n || total >= 20000) continue;
+        const name = sliceSafe(stripInvisible(n), 200);
+        const key = compareKey(name);
+        if (!key || seen.has(key)) continue;
         seen.add(key);
-        names.push(n);
+        names.push(name);
+        total++;
       }
-      out[k] = names;
+      out[sliceSafe(stripInvisible(k), 200)] = names;
     }
     return out;
   }
@@ -766,13 +824,23 @@
           ? sanitizeImportedWorldbookEntries(data.importedWorldbookEntries.card) : null,
       }
       : null;
+    // 条数上限与导入同口径：超限截断并报数，不让对抗备份把恢复拖死
+    const capList = (list) => (Array.isArray(list) ? list.slice(0, LIMITS.importEntries) : null);
+    const globalRaw = capList(data.global);
+    const cardRaw = capList(data.card);
     return {
       backedUpAt: typeof data.backedUpAt === 'string' ? data.backedUpAt : '',
       cardName: typeof data.cardName === 'string' ? data.cardName : '',
-      global: Array.isArray(data.global) ? dedupeEntryIds(data.global.map(normalizeEntry)) : null,
-      card: Array.isArray(data.card) ? dedupeEntryIds(data.card.map(normalizeEntry)) : null,
+      global: globalRaw ? dedupeEntryIds(globalRaw.map(normalizeEntry)) : null,
+      card: cardRaw ? dedupeEntryIds(cardRaw.map(normalizeEntry)) : null,
+      truncatedCount: (Array.isArray(data.global) ? data.global.length - globalRaw.length : 0)
+        + (Array.isArray(data.card) ? data.card.length - cardRaw.length : 0),
       importedWorldbookEntries: imported,
       settings: isPlainObject(data.settings) ? data.settings : null,
+      // 恢复时逐条拒绝超限条目并报数用（解析本身不丢条目，无卡备份合并时不误伤）
+      oversizedCount: countOversizedEntries(data.global) + countOversizedEntries(data.card),
+      groupTruncatedCount: countGroupTruncatedEntries(data.global)
+        + countGroupTruncatedEntries(data.card),
     };
   }
 
@@ -785,12 +853,21 @@
     for (const t of existingTitles || []) used.add(compareKey(t));
     const nextByBase = new Map();
     const allocate = (base) => {
-      const name = stripInvisible(String(base == null ? '' : base)).trim() || '未命名';
+      // 分配结果不得超过标题上限：先截基名，加序号时再给序号留位并保唯一
+      const maxTitle = LIMITS.entryTitle;
+      const name = sliceSafe(
+        stripInvisible(String(base == null ? '' : base)).trim() || '未命名', maxTitle,
+      ).trim() || '未命名';
       const key = compareKey(name);
       if (!used.has(key)) { used.add(key); return name; }
       let i = nextByBase.get(key) || 2;
-      while (used.has(compareKey(`${name} ${i}`))) i++;
-      const title = `${name} ${i}`;
+      let title = '';
+      for (;;) {
+        const suffix = ` ${i}`;
+        title = sliceSafe(name, Math.max(1, maxTitle - suffix.length)).trim() + suffix;
+        if (!used.has(compareKey(title))) break;
+        i++;
+      }
       used.add(compareKey(title));
       nextByBase.set(key, i + 1);
       return title;
@@ -812,15 +889,18 @@
     const imported = new Set((importedNames || []).map((n) => compareKey(n)));
     const kw = searchKey(keyword);
     const out = [];
-    for (const e of Array.isArray(wbEntries) ? wbEntries : []) {
+    for (const e of (Array.isArray(wbEntries) ? wbEntries : []).slice(0, 20000)) {
       if (!e) continue;
-      const name = String(e.name == null ? '' : e.name).trim();
+      const name = stripInvisible(String(e.name == null ? '' : e.name)).trim();
       if (!name || imported.has(compareKey(name))) continue;
-      const preview = sliceSafe(String(e.content == null ? '' : e.content).replace(/\s+/g, ' ').trim(), 60);
+      // 先截后折叠：超大 content 不整段 replace
+      const preview = sliceSafe(String(e.content == null ? '' : e.content).slice(0, 2000).replace(/\s+/g, ' ').trim(), 60);
       if (kw && !searchKey(name).includes(kw) && !searchKey(preview).includes(kw)) continue;
-      out.push({ name, preview, enabled: e.enabled !== false });
+      // 旧形 disable/disabled 与 enabled 并存时任一停用即停用
+      out.push({ name, preview, enabled: e.enabled !== false && e.disable !== true && e.disabled !== true });
+      if (out.length >= 2000) break;   // 收集达上限即停，调用方再截 500 并报数
     }
-    out.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+    out.sort((a, b) => a.name.localeCompare(b.name, 'zh', { numeric: true }));
     return out;
   }
 
@@ -887,6 +967,13 @@
     '山脉', '河流', '森林', '岛屿', '大陆', '王国', '帝国', '宗门', '门派', '势力',
     '组织', '帮派', '物品', '道具', '价格', '货币', '规则', '系统', '世界观', '节日',
     '食物', '商店', '任务奖励', '历史事件',
+  ];
+  // 英文组织/地点/物品信号（词边界匹配，英文条目不再因负表纯中文逃逸）
+  const NPC_NEGATIVE_EN = [
+    'kingdom', 'empire', 'guild', 'clan', 'sect', 'faction', 'organization',
+    'city', 'town', 'village', 'castle', 'palace', 'forest', 'mountain',
+    'river', 'island', 'continent', 'shop', 'market', 'academy', 'school',
+    'temple', 'tavern', 'weapon', 'artifact', 'item', 'location', 'region',
   ];
 
   /** 比较键：NFC + 剥不可见字符 + 折叠内部空白 + case-fold；显示名保留原文 */
@@ -1210,8 +1297,11 @@
       let im;
       while ((im = re.exec(cleaned))) {
         const captured = im[1];
-        const namePos = im.index + im[0].indexOf(captured);
         const cleanedName = cleanNarrativeSpeaker(captured, dictionaryNames);
+        // 位置按规整后名字在捕获段里的偏移算：**名** 的行内命中与行首粗体命中
+        // 落在同一位置去重，不双计
+        const innerOffset = cleanedName ? captured.indexOf(cleanedName) : -1;
+        const namePos = im.index + im[0].indexOf(captured) + (innerOffset > 0 ? innerOffset : 0);
         if (!cleanedName) continue;
         if ((verb || cleanedName !== captured) && /(写|记|载|传|报|述)$/.test(cleanedName)) continue;
         push(cleanedName, im[0], strength, namePos);
@@ -1224,6 +1314,7 @@
   * 扫描聊天记录找 NPC 候选。词典提及用首字/二元组索引预筛；
   * 拉丁词条单词边界匹配；中文常见词名提及不计数；候选上限 500。
   */
+  const scanDictCache = typeof WeakMap === 'function' ? new WeakMap() : null;
   function scanChatForNpcs(messages, options) {
     const opts = options || {};
     const exclude = new Set((opts.excludeNames || [])
@@ -1243,6 +1334,15 @@
       return c;
     };
 
+    // 词典/自动机跨分块复用：同一 dictionary 数组 + 同排除集只建一次
+    const dictCacheKey = (opts.excludeNames || []).slice().sort().join('\u0000');
+    const cachedDict = (opts.dictionary && scanDictCache)
+      ? scanDictCache.get(opts.dictionary) : null;
+    if (cachedDict && cachedDict.key === dictCacheKey) {
+      var dict = cachedDict.dict;
+      var preparedDictionary = opts.preparedDictionary || cachedDict.preparedDictionary;
+      var acNodes = cachedDict.acNodes;
+    } else {
     const dictByKey = new Map();
     for (const d of opts.dictionary || []) {
       const n = normalizeNpcName(d && d.name);
@@ -1259,8 +1359,8 @@
         entry.terms.push({ text: t, key: tk, common: NPC_COMMON_WORD_NAMES.has(t)});
       }
     }
-    const dict = [...dictByKey.values()].filter((d) => d.terms.length);
-    const preparedDictionary = prepareDictionary(dict.map((d) => d.name));
+    var dict = [...dictByKey.values()].filter((d) => d.terms.length);
+    var preparedDictionary = opts.preparedDictionary || prepareDictionary(dict.map((d) => d.name));
     // 拉丁词条边界正则预编译，不逐楼重建
     for (const d of dict) {
       for (const t of d.terms) {
@@ -1271,7 +1371,7 @@
       }
     }
     // 词典提及用 Aho-Corasick 自动机单趟扫描正文：同前缀词条再多也不逐词 includes
-    const acNodes = [{ next: new Map(), fail: 0, out: [] }];
+    var acNodes = [{ next: new Map(), fail: 0, out: [] }];
     dict.forEach((d, di) => {
       for (const t of d.terms) {
         if (t.common) continue;
@@ -1301,6 +1401,10 @@
           queue.push(u);
         }
       }
+    }
+    if (opts.dictionary && scanDictCache) {
+      scanDictCache.set(opts.dictionary, { key: dictCacheKey, dict, preparedDictionary, acNodes });
+    }
     }
     const mentionMatches = (text) => {
       const hay = String(text).normalize('NFC');
@@ -1393,8 +1497,8 @@
 
   /** 世界书人物信号按字段/分句形态匹配（行首 age:、年龄：、分句首性格…） */
   const NPC_PERSON_SIGNAL_RES = NPC_PERSON_SIGNALS.map((signal) => (/^[a-z]+$/i.test(signal)
-    ? new RegExp(`(^|[\\n;；])\\s*${signal}\\s*[:=]`, 'im')
-    : new RegExp(`(^|[\\n。；;，,、【\\[（(])\\s*${signal}\\s*(?:[:：=]|为|是|[,，、]|[^\\s的测限规])`)));
+    ? new RegExp(`(^|[\\n;；.。])\\s*${signal}\\s*[:=]`, 'im')
+    : new RegExp(`(?:^|[\\n。；;，,、【\\[（(\\s])\\s*${signal}\\s*(?:[:：=]|为|是|[,，、]|[^\\s的测限规])|${signal}\\s*[:：=]`)));
   function countPersonSignalHits(content) {
     const text = String(content || '').slice(0, 5000);
     let hits = 0;
@@ -1417,19 +1521,24 @@
         .filter((k) => typeof k === 'string')
         .map((k) => k.trim()).filter(Boolean);
     };
-    for (const e of Array.isArray(wbEntries)? wbEntries: []) {
+    for (const e of (Array.isArray(wbEntries)? wbEntries: []).slice(0, 20000)) {
       if (!e) continue;
-      const rawName = String(e.name == null? '': e.name).trim();
+      const rawName = stripInvisible(String(e.name == null? '': e.name)).trim();
+      // 顶层 keys/key 与 strategy.keys 兼容（旧形/异型宿主），strategy 优先
       let keys = parseKeys(e.strategy && e.strategy.keys);
+      if (!keys.length) keys = parseKeys(e.keys != null ? e.keys : e.key);
       let secondaryKeys = parseKeys(e.strategy && e.strategy.keys_secondary);
       if (!secondaryKeys.length) secondaryKeys = parseKeys(e.keys_secondary);
+      keys = keys.slice(0, 100);            // 触发词只看前 100，防对抗条目拖慢
+      secondaryKeys = secondaryKeys.slice(0, 100);
       if (e.use_regex) {
         const noRegex = (k) =>!/[\^$.*+?()[\]{}|\\]/.test(k) &&!k.startsWith('/');
         keys = keys.filter(noRegex);
         secondaryKeys = secondaryKeys.filter(noRegex);
       }
       const content = String(e.content == null? '': e.content);
-      const head = content.replace(/\s+/g, ' ').trim().slice(0, 1000);
+      // 先截后折叠空白：超大 content 不整段 replace
+      const head = content.slice(0, 4000).replace(/\s+/g, ' ').trim().slice(0, 1000);
 
       const keyNames = keys.map(normalizeNpcName).filter((k) => isLikelyPersonName(k, false));
       const aliasOf = (list) => list.map(normalizeNpcName)
@@ -1445,7 +1554,8 @@
             seen.add(key);
             uniq.push({ a, i});
         });
-        uniq.sort((x, y) => codePointLength(x.a) - codePointLength(y.a) || x.i - y.i);
+        uniq.sort((x, y) => codePointLength(x.a) - codePointLength(y.a)
+            || x.a.localeCompare(y.a, 'zh') || x.i - y.i);
         return uniq.map((x) => x.a);
       };
       const primaryAliases = dedupeAliases(aliasOf(keys));
@@ -1479,20 +1589,63 @@
     if (head.startsWith(firstName) || head.includes(`${firstName}是`) || head.includes(`名叫${firstName}`)) {
       score += 1; reasons.push('正文以人物介绍开头');
     }
-    // 负面信号：区分条目本身是组织/地点 vs 人物隶属（宗门弟子/位于某地不重扣）
-    const negInName = NPC_NEGATIVE_SIGNALS.filter((sig) => rawName.includes(sig));
-    const firstClause = head.slice(0, 160);
-    const subjectIsPlaceOrg = new RegExp(
-      `^${firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*(?:是|为|位于|坐落于|坐落在)`,
-    ).test(firstClause)
-      && NPC_NEGATIVE_SIGNALS.some((sig) => firstClause.includes(sig))
-      &&!/(弟子|成员|门人|学生|出身|来自|住在|居住)/.test(firstClause);
-    const negHits = subjectIsPlaceOrg
-      ? NPC_NEGATIVE_SIGNALS.filter((sig) => firstClause.includes(sig))
-      : negInName;
-    if (negHits.length) { score -= Math.min(4, negHits.length * 2); reasons.push('更像地点/物品/规则条目');}
+    // 负面信号（第五轮重构）：豁免只给「人物主语隶属谓语」，组织/地点谓语不豁免；
+    // 首句任意位置负信号轻扣，覆盖逗号式/非主语式；人名含负词被人物信号对冲。
+    const escName = firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const firstSentence = (head.split(/[。！？!?\n]/)[0] || '').slice(0, 160);
+    const negIn = (text) => NPC_NEGATIVE_SIGNALS.filter((sig) => text.includes(sig))
+      .concat(NPC_NEGATIVE_EN.filter((w) => new RegExp(`\\b${w}\\b`, 'i').test(text)));
+    const negInName = negIn(rawName);
+    const negInFirst = negIn(firstSentence);
+    // 组织/地点谓语：弟子三千/成员遍布/学生众多、位于/坐落/人口/面积等以条目为主语的陈述
+    const orgPredicate = /(弟子|成员|门人|学生)(三千|众多|遍布|遍及|云集|过万|数[百千万十]|们)/.test(firstSentence)
+      || (/(城|阁|宗|府|学府|学院|王国|帝国|商店|客栈)$/.test(rawName)
+        && new RegExp(`^${escName}[，,]?\\s*(?:住在|居住|城里|城中|之内)`).test(firstSentence))
+      || new RegExp(`^${escName}\\s*(?:弟子|成员|门人|学生)`).test(firstSentence)
+      || new RegExp(`^${escName}[，,]?\\s*(?:位于|坐落|地处|人口|面积|建筑|街道|城门|遍布|历史悠久)`).test(firstSentence)
+      || /(遍布各地|成员遍布|弟子众多|学生众多)/.test(firstSentence);
+    // 人物隶属：主语是人、谓语是身份/隶属（是帝国公主/是王国骑士/商店老板娘/宗门弟子/住在某地）
+    const personMembership = !orgPredicate && new RegExp(
+      `^${escName}(?:是|为|乃|，|,)?[^。；;]{0,28}?(?:弟子|成员|门人|学生|公主|王子|骑士|老板娘|掌柜|猎户|渔民|剑客|书生|侠客|医生|老师|出身|来自|住在|居住|任职|效力)`,
+    ).test(firstSentence);
+    const subjectIsPlaceOrg = orgPredicate
+      || (new RegExp(`^${escName}\\s*(?:是|为|位于|坐落于|坐落在)`).test(firstSentence)
+        && negInFirst.length > 0 && !personMembership);
+    let negPenalty = 0;
+    if (subjectIsPlaceOrg) {
+      negPenalty = Math.min(4, Math.max(2, negInFirst.length) * 2);
+    } else if (personMembership) {
+      negPenalty = 0;   // 林晚是帝国公主这类稀疏条目不误伤
+    } else if (negInFirst.length) {
+      // 逗号式/非主语式（霜白剑，…商店；大陆东部有一座青云城）首句轻扣
+      negPenalty = Math.min(4, negInFirst.length * 2);
+      // 人物字段对冲：有明确人物设定时减半，不失去自动勾选
+      if (personHits >= 2) negPenalty = Math.ceil(negPenalty / 2);
+      if (personHits >= 3) negPenalty = 0;
+    }
+    // 人名本身含负词（王大陆/李森林/赵岛屿）：有人物信号对冲则不扣，无信号才扣
+    if (!subjectIsPlaceOrg && negInName.length && !personMembership) {
+      const namePenalty = personHits >= 1 ? 0 : Math.min(2, negInName.length * 2);
+      negPenalty = Math.max(negPenalty, namePenalty);
+    }
+    if (negPenalty) { score -= negPenalty; reasons.push('更像地点/物品/规则条目'); }
     if (/(规则|系统|设定|世界观|指南|说明|协议|格式|模板|指令|须知|总览|目录)/.test(rawName)) score -= 5;
     if (codePointLength(rawName) > 14 || /[。！？]/.test(rawName)) score -= 2;
+    // 双人条目分段计分：正文里各自名字附近的人物/负信号分别算，不共享总分双扣
+    const perNameScore = (displayName) => {
+      if (displayNames.length < 2) return score;
+      const idx = head.indexOf(displayName);
+      if (idx < 0) return score;
+      const seg = head.slice(Math.max(0, idx - 20), idx + 220);
+      let delta = 0;
+      if (countPersonSignalHits(seg)) delta += 1;
+      const segNeg = negIn(seg.split(/[。！？!?]/)[0] || '');
+      const segMember = new RegExp(
+        `${displayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^。；;]{0,28}?(?:弟子|公主|骑士|老板娘|学生|成员)`,
+      ).test(seg);
+      if (segNeg.length && !segMember && !countPersonSignalHits(seg)) delta -= 2;
+      return score + delta;
+    };
 
     for (const displayName of displayNames) {
       const aliases = [...primaryAliases,...secondaryAliases]
@@ -1502,10 +1655,10 @@
       out.push({
           name: displayName,
           aliases,
-          score,
+          score: perNameScore(displayName),
           reasons: reasons.slice(),
           preview: sliceSafe(head, 60),
-          enabled: e.enabled!== false,
+          enabled: e.enabled!== false && e.disable !== true && e.disabled !== true,
           worldbook: String(worldbookName || ''),
           entryName: rawName || displayName,
           uid: e.uid == null? null: e.uid,
@@ -1562,7 +1715,9 @@
         }
     });
     for (const c of list) {
-      c.effectiveAliases = c.aliases.filter((a) => {
+      // 低分（<0）世界书候选多半是地点/组织，其别名含人名时不参与合并，防污染真人
+      const lowScoreWb = c.isWorldbook && Number.isFinite(c.raw.score) && c.raw.score < 0;
+      c.effectiveAliases = lowScoreWb ? [] : c.aliases.filter((a) => {
           const key = npcCompareKey(a);
           const owners = wbAliasOwners.get(key);
           if (owners && owners.size >= 2) return false;
@@ -1616,6 +1771,7 @@
           return sourceRank(cb) - sourceRank(ca)
             || ((Number.isFinite(cb.raw.score)? cb.raw.score: 0) - (Number.isFinite(ca.raw.score)? ca.raw.score: 0))
             || ((Number.isFinite(cb.raw.count)? cb.raw.count: 0) - (Number.isFinite(ca.raw.count)? ca.raw.count: 0))
+            || ca.name.localeCompare(cb.name, 'zh')
             || a - b;
       });
       const display = list[ranked[0]];
@@ -1688,7 +1844,10 @@
           ? Math.max(chatCount, greetingCount)
           : chatCount + greetingCount);
       if (!target.preview && target.snippets.length) target.preview = target.snippets[0];
-      target.aliases = target.aliases.slice(0, 8);
+      // 别名截断定序：先按长度、再 localeCompare 排序后截 8，不依赖输入顺序
+      target.aliases = target.aliases
+        .sort((a, b) => codePointLength(a) - codePointLength(b) || a.localeCompare(b, 'zh'))
+        .slice(0, 8);
       merged.push(target);
     }
 
@@ -1697,7 +1856,7 @@
     return { candidates: merged.slice(0, 500), excludedCount, truncatedCount};
   }
 
-  /** NPC 候选导入成条目时自动填的描述（只给用户看，不注入） */
+  /** NPC 候选导入成条目时自动填的描述（不注入；随本卡分享/导出/备份带走） */
   function npcDesc(candidate) {
     const c = candidate || {};
     const parts = ['NPC'];
@@ -1710,12 +1869,42 @@
   }
 
 
-  /** 数值夹取 */
+  /** 数值夹取。契约：max<=min 时返回 min（退化区间取下限，各调用点等价） */
   function clamp(n, min, max) {
     const v = Number(n);
     if (!Number.isFinite(v)) return min;
     if (max < min) return min;
     return Math.min(Math.max(v, min), max);
+  }
+
+  /**
+   * 批量粘贴名字解析（统计与导入共用同一口径）：
+   * 按行拆、行内 tab/逗号/分号分隔（中文名本身不含这些分隔符）；
+   * 剥行首编号/符号（1.、2、-、•、【1】等）；
+   * 重名按比较键去重并报数。返回 { names, duplicates }。
+   */
+  function parsePasteNames(text) {
+    const src = String(text == null ? '' : text);
+    const names = [];
+    const seen = new Set();
+    let duplicates = 0;
+    for (const line of src.split(/\r\n?|\n/)) {
+      for (const part of line.split(/[\t,，;；]/)) {
+        let name = stripInvisible(part).trim();
+        for (let round = 0; round < 2; round++) {
+          const before = name;
+          name = name.replace(/^(?:【\d+】|\[\d+\]|\(\d+\)|（\d+）|\d+\s*[.、)）:：]|[-•·*#]+)\s*/, '').trim();
+          if (name === before) break;
+        }
+        name = name.replace(/\s+/g, ' ').trim();
+        if (!name) continue;
+        const key = compareKey(name);
+        if (seen.has(key)) { duplicates++; continue; }
+        seen.add(key);
+        names.push(name);
+      }
+    }
+    return { names, duplicates };
   }
 
   /**
@@ -1753,6 +1942,7 @@
     entryDesc: 2000,
     entryContent: 20000,
     pasteNames: 5000,
+    poolEntries: 20000,   // 单池总量软上限：导入/粘贴超限明示拒绝，不静默膨胀
   };
 
   const DEFAULT_SETTINGS = {
@@ -1790,8 +1980,9 @@
     if (validBackupFileName(src.backupFileName)) s.backupFileName = src.backupFileName;
     else if (src.backupFileName === '') s.backupFileName = '';
     const now = Date.now();
-    if (Number.isFinite(src.lastBackupAt) && src.lastBackupAt >= 0 && src.lastBackupAt <= now + 86400000) {
-      s.lastBackupAt = Math.floor(src.lastBackupAt);
+    // 时钟回拨时未来备份时间夹到 now，不清零（清零会假报「还没有备份过」）
+    if (Number.isFinite(src.lastBackupAt) && src.lastBackupAt > 0) {
+      s.lastBackupAt = Math.min(Math.floor(src.lastBackupAt), now);
     }
     for (const k of ['ballPosition', 'panelPosition']) {
       const pos = src[k];
@@ -1841,6 +2032,106 @@
     return out;
   }
 
+  /** 单调时钟窗口判断：负差（时钟回拨/假时钟倒退）不算窗口内，避免长时封锁 */
+  function withinWindow(startAt, nowAt, windowMs) {
+    const diff = Number(nowAt) - Number(startAt);
+    return Number.isFinite(diff) && diff >= 0 && diff < windowMs;
+  }
+
+  /** 条目是否超过长度上限（批量粘贴/世界书导入/恢复/JSON 导入共用同一口径） */
+  function entryOversized(raw) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    return String(r.title || '').length > LIMITS.entryTitle
+      || String(r.desc || '').length > LIMITS.entryDesc
+      || String(r.content || '').length > LIMITS.entryContent;
+  }
+  function countOversizedEntries(list) {
+    return (Array.isArray(list) ? list : []).filter(entryOversized).length;
+  }
+  /** 分组名超过 30 字会被静默截断，导入/恢复时报数用 */
+  function countGroupTruncatedEntries(list) {
+    return (Array.isArray(list) ? list : []).filter((e) => e && typeof e.group === 'string'
+      && stripInvisible(e.group).trim().length > 30).length;
+  }
+
+  /** UTF-8 字节数（导入大小上限按字节算，不按 UTF-16 字符数） */
+  function utf8ByteLength(str) {
+    const s = String(str == null ? '' : str);
+    try {
+      if (typeof TextEncoder === 'function') return new TextEncoder().encode(s).length;
+    } catch (e) { /* 落到手写计数 */ }
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      let code = s.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) { code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00); i++; }
+        else code = 0xfffd;
+      } else if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
+      bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  /** 日志单条截断，截断时带省略标记 */
+  function truncateForLog(msg, max) {
+    const limit = Number.isFinite(max) && max > 10 ? Math.floor(max) : 500;
+    const s = String(msg == null ? '' : msg);
+    return s.length > limit ? `${sliceSafe(s, limit - 1)}…` : s;
+  }
+
+  /**
+   * 备份时间显示：不可解析或未来超过 24 小时容忍一律返回空（调用方显示「未知时间」），
+   * 不把脏时间原样报给用户。
+   */
+  function formatBackedUpAt(value, nowMs) {
+    if (typeof value !== 'string' || !value.trim()) return '';
+    const t = new Date(value).getTime();
+    if (!Number.isFinite(t)) return '';
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (t > now + 86400000) return '';
+    try {
+      return new Date(t).toLocaleString('zh-CN', { hour12: false });
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /**
+   * AI 提取摘录拼装：开场白最多 2000 字，近期聊天从最新楼往回装填剩余预算
+   * （旧实现整段截断会把最新楼层切掉），选中的楼层恢复时间顺序。
+   */
+  function buildAiExcerpt(greetingText, recentLines, maxChars) {
+    const budget = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 6000;
+    const parts = [];
+    let used = 0;
+    const greeting = String(greetingText == null ? '' : greetingText).trim();
+    if (greeting) {
+      const part = `【开场白】\n${sliceSafe(greeting, 2000)}`;
+      parts.push(part);
+      used = part.length;
+    }
+    const lines = (Array.isArray(recentLines) ? recentLines : [])
+      .map((l) => sliceSafe(String(l == null ? '' : l), 300))
+      .filter((l) => l.trim());
+    if (lines.length) {
+      const header = '【近期聊天】\n';
+      let room = budget - used - (parts.length ? 2 : 0) - header.length;
+      const picked = [];
+      for (let i = lines.length - 1; i >= 0 && room > 0; i--) {
+        const cost = lines[i].length + (picked.length ? 1 : 0);
+        if (cost > room) {
+          if (!picked.length) picked.push(sliceSafe(lines[i], room));
+          break;
+        }
+        picked.push(lines[i]);
+        room -= cost;
+      }
+      if (picked.length) parts.push(header + picked.reverse().join('\n'));
+    }
+    return sliceSafe(parts.join('\n\n'), budget);
+  }
+
   /* __TEST_SLICE_END__ */
 
   /* ==================== 状态 ==================== */
@@ -1859,6 +2150,7 @@
     selectedId: null,            // 键盘导航当前选中的条目 id
     visibleIds: [],              // 当前列表里可见条目的 id 顺序（键盘导航用）
     lastClosedAt: 0,
+    lastClosedAtMono: 0,    // 单调时钟版关闭时刻（墙钟回拨不长时封锁防重开）
     lastClosedSource: '',   // 关闭来源：outside=点击外部（防重开只针对它）
     panelPrevFocus: null,
     modalPrevFocus: null,
@@ -1866,6 +2158,7 @@
     openModalToken: 0,           // 当前弹窗的令牌，closeModal 靠它避免关错弹窗
     openModalOnClose: null,
     openModalConfirmClose: null, // 脏表单关闭确认：返回提示文案表示需确认
+    openModalBusy: false,   // 顶层弹窗异步按钮进行中：Esc/遮罩不关闭
     modalStack: [],              // 设置子弹窗等叠层：关闭上层后恢复下层原 DOM/表单
     flushSearch: null,
     clearSearch: null,
@@ -1892,6 +2185,15 @@
     for (const id of pendingTimers) clearTimeout(id);
     pendingTimers.clear();
   }
+  /** 单调时钟（performance.now）：防重/防重开/撤销过期/AI 总时限用，墙钟回拨不影响 */
+  function monoNow() {
+    try {
+      const perf = host.performance
+        || (typeof performance !== 'undefined' ? performance : null);
+      if (perf && typeof perf.now === 'function') return perf.now();
+    } catch (e) { /* 落到墙钟 */ }
+    return Date.now();
+  }
   // AI 提取全局单飞状态
   const aiExtractState = { seq: 0, generationId: '', running: false };
   let scriptButtonEvent = null;
@@ -1910,16 +2212,22 @@
   function pushLog(level, msg) {
     let time = '';
     try {
-      time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      time = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+        + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
     } catch (e) {
       time = '';
     }
-    logs.push({ time, level, msg: sliceSafe(String(msg == null ? '' : msg), 500) });
+    logs.push({ time, level, msg: truncateForLog(msg, 500) });
     if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
     const panel = doc.getElementById(PANEL_ID);
     const box = panel && panel.querySelector('.rpt-logs');
     const expanded = box && !box.classList.contains('rpt-collapsed');
-    if (level === 'error' && !expanded) logErrorCount++;
+    // 日志区展开但面板不可见/被弹窗遮挡时，用户其实没看见，未读错误照样累加
+    const logsVisible = expanded && panel && !panel.classList.contains('rpt-hidden')
+      && !state.openModalEl;
+    if (level === 'error' && !logsVisible) logErrorCount++;
     if (expanded) renderLogs();
     else if (level === 'error') renderLogButton();
   }
@@ -1962,6 +2270,15 @@
     } catch (e) { logWarn(`${label || '异步接口'}失败`, e); }
     return value;
   }
+  /** 宿主写接口假成功判定：false / {ok:false} / {success:false} 都算失败，undefined 是正常返回 */
+  function isFailureResult(v) {
+    return v === false || (!!v && typeof v === 'object' && (v.ok === false || v.success === false));
+  }
+  /** 名字归一化：只认非空字符串，Promise/对象一律当取不到（thenable 挂 catch 防未处理拒绝） */
+  function safeNameValue(v, label) {
+    if (v && typeof v.then === 'function') { guardThenable(v, label || 'getCurrentCharacterName'); return ''; }
+    return typeof v === 'string' && v.trim() ? v : '';
+  }
   /** 给可能挂死的接口调用加超时；迟到结果被丢弃且其拒绝已被处理 */
   function callWithTimeout(fn, args, ms, label) {
     let timer = null;
@@ -1986,7 +2303,10 @@
       const t = host.toastr || (typeof toastr !== 'undefined' ? toastr : null);
       if (t && typeof t[type] === 'function') { guardThenable(t[type](msg, '', { escapeHtml: true }), 'toastr'); return; }
     } catch (e) { /* ignore */ }
-    log(`[${type}] ${msg}`);
+    // toastr 通道失效时按级别落日志，不把错误降级成 info
+    if (type === 'error') logError(`[${type}] ${msg}`);
+    else if (type === 'warning') logWarn(`[${type}] ${msg}`);
+    else log(`[${type}] ${msg}`);
   }
 
   /** 调用可能是异步的酒馆助手接口。只抛不记，错误由调用方统一记录 */
@@ -2013,6 +2333,14 @@
   /* __EL_SLICE_START__ */
   function el(tag, attrs, children) {
     const node = doc.createElement(tag);
+    // 输入框统一属性：关自动完成/大写/拼写检查，dir=auto 让 RTL 文本方向正确
+    if (tag === 'input' || tag === 'textarea') {
+      node.setAttribute('autocomplete', 'off');
+      node.setAttribute('autocapitalize', 'none');
+      node.setAttribute('spellcheck', 'false');
+      node.setAttribute('dir', 'auto');
+      node.setAttribute('enterkeyhint', 'done');
+    }
     if (attrs) {
       for (const k in attrs) {
         if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
@@ -2068,6 +2396,10 @@
   const legacyCleanupInFlight = { global: false, card: false };
   let savePendingCount = 0;
   let mutatePendingCount = 0;
+  // 已提交快照：直接 saveStore/备份在 mutate 未提交时只写已提交数据，失败回滚不被绕过
+  const committedSnapshot = { global: null, card: null };
+  // 写入熔断：宿主写入超时后状态未知，该池后续写快速失败明示，不静默排队；刷新后恢复
+  const writeBroken = { global: '', card: '' };
 
   function markReadFailed(pool, reason, message, err) {
     dataReadFailed[pool] = true;
@@ -2078,10 +2410,20 @@
 
   /** 当前是否有角色卡上下文（区分「无卡」与其它读取错误） */
   function cardContextState() {
+    // 群聊优先判：群聊里 getCurrentCharacterName 可能仍返回某个成员名，
+    // 但没有单卡本卡池（与 README 一致），groupId 非空判无卡优雅降级
+    try {
+      const st = host.SillyTavern;
+      if (st && typeof st.getContext === 'function') {
+        const ctx = st.getContext();
+        if (ctx && ctx.groupId) return { known: true, has: false };
+        if (ctx && ctx.characterId != null) return { known: true, has: true };
+      }
+    } catch (e) { /* 继续看角色名 */ }
     try {
       const fn = G('getCurrentCharacterName');
       if (fn) {
-        const name = fn();
+        const name = safeNameValue(fn());
         if (name) return { known: true, has: true };
       }
     } catch (e) { /* 继续看宿主上下文 */ }
@@ -2089,14 +2431,12 @@
       const st = host.SillyTavern;
       if (st && typeof st.getContext === 'function') {
         const ctx = st.getContext();
-        if (ctx) {
-          return { known: true, has: !!(ctx.groupId || ctx.characterId != null) };
-        }
+        if (ctx) return { known: true, has: ctx.characterId != null };
       }
     } catch (e) { /* ignore */ }
     try {
       const fn = G('getCurrentCharacterName');
-      if (fn && !fn()) return { known: true, has: false };
+      if (fn && !safeNameValue(fn())) return { known: true, has: false };
     } catch (e) { /* ignore */ }
     return { known: false, has: false };
   }
@@ -2114,6 +2454,15 @@
    * 返回非表或缺失但 insert 存在、store version>1）同样分池禁写。
    */
   function readStore(pool) {
+    // 群聊/无卡先判：群聊里 character 变量可能仍是上一张卡的数据，不能当本卡池
+    if (pool === 'card') {
+      const ctx0 = cardContextState();
+      if (ctx0.known && !ctx0.has) {
+        dataReadFailed.card = false;
+        dataWriteBlockReason.card = '';
+        return null;
+      }
+    }
     legacyKeyUsed[pool] = '';
     legacyCleanupPending[pool] = false;
     // 上次清理失败的旧键若还在且新键已落盘，标记待清理（loadAll/下次保存重试，不成孤儿）
@@ -2185,7 +2534,16 @@
         logError(`「${poolName(pool)}」池 entries 不是数组，已禁止写该池以防覆盖`);
         store.entries = [];
       } else {
-        store.entries = dedupeEntryIds((Array.isArray(raw.entries) ? raw.entries : []).map(normalizeEntry));
+        const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+        const oversized = countOversizedEntries(rawEntries);
+        if (oversized) {
+          // 超限条目不静默丢弃：原样保留在池里，只明示（编辑/导出时用户可见）
+          logWarn(`「${poolName(pool)}」池有 ${oversized} 条超过长度上限，已原样保留未丢弃`);
+        }
+        if (rawEntries.length > LIMITS.poolEntries) {
+          logWarn(`「${poolName(pool)}」池条目 ${rawEntries.length} 条超过软上限 ${LIMITS.poolEntries}，已原样保留，建议精简`);
+        }
+        store.entries = dedupeEntryIds(rawEntries.map(normalizeEntry));
       }
       if ('importedWorldbookEntries' in raw && raw.importedWorldbookEntries !== undefined) {
         const imp = raw.importedWorldbookEntries;
@@ -2242,41 +2600,72 @@
     return freeze(clone);
   }
 
-  function buildStorePayload(pool, store) {
+  function buildStorePayload(pool, store, useCommitted) {
+    const snap = useCommitted ? committedSnapshot[pool] : null;
+    const src = snap && snap.store === store ? snap : null;
     const payload = {
       version: 1,
-      entries: store ? store.entries : [],
-      importedWorldbookEntries: sanitizeImportedWorldbookEntries(store && store.importedWorldbookEntries),
+      entries: src ? src.entries : (store ? store.entries : []),
+      importedWorldbookEntries: sanitizeImportedWorldbookEntries(
+        src ? src.importedWorldbookEntries : (store && store.importedWorldbookEntries)),
     };
     if (pool === 'global') payload.settings = settings;
     return deepCloneFreeze(payload);
+  }
+  function noteCommitted(pool, store, payload) {
+    if (!store || !payload) return;
+    committedSnapshot[pool] = {
+      store,
+      entries: payload.entries,
+      importedWorldbookEntries: payload.importedWorldbookEntries,
+    };
   }
 
   /**
    * 真正写盘（内部实现，外部请用 saveStore）。
    * payload 在入队时已深拷贝冻结，队列等待期间的内存改动不会串进本次写入。
    */
-  async function writeStore(pool, capturedStore, payload) {
+  async function writeStore(pool, capturedStore, payload, opts) {
+    const quiet = !!(opts && opts.quiet);   // 业务层统一报一次时，存储层不重复 toast
     if (disposed) { logWarn('实例已卸载/被接管，本次写入已作废'); return false; }
     if (dataReadFailed[pool]) {
-      toast(`保存已阻止：「${poolName(pool)}」池之前的数据读取异常，刷新页面后再试`, 'error');
+      if (!quiet) toast(`保存已阻止：「${poolName(pool)}」池之前的数据读取异常，刷新页面后再试`, 'error');
+      else logWarn(`保存已阻止：「${poolName(pool)}」池之前的数据读取异常`);
       return false;
     }
     const fn = G('insertOrAssignVariables');
-    if (!fn) { toast('保存失败：酒馆助手接口不可用', 'error'); return false; }
+    if (!fn) { if (!quiet) toast('保存失败：酒馆助手接口不可用', 'error'); else logWarn('保存失败：酒馆助手接口不可用'); return false; }
     const store = pool === 'card' ? cardStore : globalStore;
-    if (!store) { toast('保存失败：数据池不可用（可能没有打开角色卡）', 'error'); return false; }
+    if (!store) { if (!quiet) toast('保存失败：数据池不可用（可能没有打开角色卡）', 'error'); else logWarn('保存失败：数据池不可用'); return false; }
     if (capturedStore && capturedStore !== store) {
       logWarn('数据池已重载（聊天或角色卡切换），本次写入已作废');
       return false;
     }
     if (store.version > 1) {
-      toast(`保存已阻止：「${poolName(pool)}」池数据版本过新，请更新企鹅提词板`, 'error');
+      if (!quiet) toast(`保存已阻止：「${poolName(pool)}」池数据版本过新，请更新企鹅提词板`, 'error');
+      else logWarn(`保存已阻止：「${poolName(pool)}」池数据版本过新`);
       return false;
     }
-    const finalPayload = payload || buildStorePayload(pool, store);
+    if (writeBroken[pool]) {
+      const msg = `保存已阻止：「${poolName(pool)}」池上次写入超时、状态未知，请刷新页面确认后再操作`;
+      if (!quiet) toast(msg, 'error'); else logWarn(msg);
+      return false;
+    }
+    let finalPayload;
     try {
-      await callApi(fn, { [STORE_KEY]: finalPayload }, poolOption(pool));
+      finalPayload = payload || buildStorePayload(pool, store);
+    } catch (e) {
+      logError('拼装保存数据失败', e);
+      if (!quiet) toast('保存失败：数据拼装出错', 'error');
+      return false;
+    }
+    try {
+      // 写入任务超时熔断：永不 settle 的宿主写入不堵死 saveChain/备份/恢复；
+      // 熔断后拒后续写，迟到旧写即使落盘也不会被更新的写覆盖（因为没有更新的写）
+      const writeResult = await callWithTimeout(
+        fn, [{ [STORE_KEY]: finalPayload }, poolOption(pool)], 12000, 'insertOrAssignVariables');
+      if (isFailureResult(writeResult)) throw new Error('insertOrAssignVariables 返回失败');
+      noteCommitted(pool, store, finalPayload);
       const legacyKey = legacyKeyUsed[pool];
       if (legacyKey) {
         const liveNow = pool === 'card' ? cardStore : globalStore;
@@ -2292,7 +2681,8 @@
             logWarn(`deleteVariable 接口缺失，旧键「${legacyKey}」未清理（保留待清理标记）`);
           } else {
             try {
-              await callApi(del, legacyKey, poolOption(pool));
+              const delResult = await callApi(del, legacyKey, poolOption(pool));
+              if (isFailureResult(delResult)) throw new Error('deleteVariable 返回失败');
               legacyKeyUsed[pool] = '';
               legacyCleanupPending[pool] = false;
               legacyCleanupAttempted[pool] = '';
@@ -2307,22 +2697,36 @@
       }
       return true;
     } catch (e) {
+      if (e && e.isTimeout) {
+        writeBroken[pool] = 'write-timeout';
+        logError(`「${poolName(pool)}」池写入超时，已熔断后续写入（状态未知，请刷新确认）`, e);
+        if (!quiet) toast(`保存超时：「${poolName(pool)}」池写入状态未知，已暂停后续保存，请刷新页面确认`, 'error');
+        return false;
+      }
       logError('保存失败', e);
-      toast(`保存失败：${e && e.message ? e.message : e}`, 'error');
+      if (!quiet) toast(`保存失败：${e && e.message ? e.message : e}`, 'error');
       return false;
     }
   }
 
   // 写盘串行队列 + payload 入队时深拷贝冻结
   let saveChain = Promise.resolve();
-  function saveStore(pool, capturedStore) {
-    const source = capturedStore || (pool === 'card' ? cardStore : globalStore);
-    const payload = buildStorePayload(pool, source);
+  function saveStore(pool, capturedStore, opts) {
     savePendingCount++;
-    const run = saveChain.then(
-      () => writeStore(pool, capturedStore, payload),
-      () => writeStore(pool, capturedStore, payload),
-    );
+    const exec = () => {
+      try {
+        const source = capturedStore || (pool === 'card' ? cardStore : globalStore);
+        // payload 执行时生成；非 mutate 的直接保存若有未提交 mutate，只写已提交快照
+        const useCommitted = !(opts && opts.allowLive) && mutatePendingCount > 0;
+        const payload = buildStorePayload(pool, source, useCommitted);
+        return writeStore(pool, capturedStore, payload, opts);
+      } catch (e) {
+        logError('保存失败（拼装数据出错）', e);
+        if (!(opts && opts.quiet)) toast('保存失败：数据拼装出错', 'error');
+        return false;
+      }
+    };
+    const run = saveChain.then(exec, exec);
     saveChain = run.then(() => {}, () => {});
     return run.then(
       (v) => { savePendingCount--; return v; },
@@ -2335,8 +2739,8 @@
    * 超时后弹窗可关；迟到结果如实刷新（成功补备份，失败明确报错）。
    */
   const SAVE_TIMEOUT_MS = 10000;
-  function awaitSave(pool, capturedStore) {
-    const promise = saveStore(pool, capturedStore);
+  function awaitSave(pool, capturedStore, opts) {
+    const promise = saveStore(pool, capturedStore, opts);
     let timer = null;
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => resolve('timeout'), SAVE_TIMEOUT_MS);
@@ -2348,11 +2752,14 @@
       clearTimeout(timer);
       if (r === 'timeout') {
         logWarn('保存超时（10 秒），写入可能仍在进行，未回滚；迟到落盘后会如实刷新');
-        toast('保存超时，写入可能仍在进行（未回滚），请稍候再操作', 'warning');
+        if (!(opts && opts.quiet)) toast('保存超时，写入可能仍在进行（未回滚），请稍候再操作', 'warning');
         promise.then((ok) => {
           if (disposed) return;
           if (ok) { log('迟到保存已落盘'); scheduleAutoBackup(); renderAll(); }
-          else { logError('迟到保存最终失败，内存数据与存档可能不一致，请刷新确认'); toast('迟到保存最终失败，请刷新页面确认数据', 'error'); }
+          else {
+            logError('迟到保存最终失败，内存数据与存档可能不一致，请刷新确认');
+            if (!(opts && opts.quiet)) toast('迟到保存最终失败，请刷新页面确认数据', 'error');
+          }
         }, () => {});
         return { ok: false, timedOut: true };
       }
@@ -2361,10 +2768,11 @@
   }
 
   /** 弹窗保存前的检查：数据池是否还是打开弹窗时那一个 */
-  function storeStillValid(pool, captured) {
+  function storeStillValid(pool, captured, quiet) {
     const live = pool === 'card' ? cardStore : globalStore;
     if (!live || live !== captured) {
-      toast('聊天或角色卡已切换，请关掉弹窗重新操作', 'warning');
+      if (!quiet) toast('聊天或角色卡已切换，请关掉弹窗重新操作', 'warning');
+      else logWarn('聊天或角色卡已切换，本次操作已作废');
       return false;
     }
     return true;
@@ -2374,6 +2782,12 @@
   // 并发两次操作时第一次失败回滚不会抹掉第二次的改动
   let mutateChain = Promise.resolve();
   function mutateStore(pool, mutator, opts = {}) {
+    // 入队默认捕获当前池身份：排队中切卡时不写新卡（调用方未传 expectedStore 也一样）
+    if (!opts.expectedStore) {
+      opts = Object.assign({}, opts, {
+        expectedStore: pool === 'card' ? cardStore : globalStore,
+      });
+    }
     mutatePendingCount++;
     const run = mutateChain.then(
       () => mutateStoreInner(pool, mutator, opts),
@@ -2398,9 +2812,12 @@
       return { ok: false, reason: 'store-changed' };
     }
     const snapshotEntries = live.entries.map((e) => JSON.parse(JSON.stringify(e)));
-    const snapshotImported = sanitizeImportedWorldbookEntries(
-      JSON.parse(JSON.stringify(live.importedWorldbookEntries || {})),
-    );
+    // 导入记录浅拷贝（数组逐个 slice）：全量快照克隆瘦身，条目仍深拷贝保回滚语义
+    const snapshotImported = Object.create(null);
+    for (const k of Object.keys(live.importedWorldbookEntries || {})) {
+      const v = live.importedWorldbookEntries[k];
+      snapshotImported[k] = Array.isArray(v) ? v.slice() : v;
+    }
     const rollback = () => {
       live.entries = snapshotEntries;
       live.importedWorldbookEntries = snapshotImported;
@@ -2410,16 +2827,28 @@
     } catch (e) {
       logError('改动数据出错', e);
       rollback();
-      toast('操作失败：' + (e && e.message ? e.message : e), 'error');
+      if (!opts.quiet) toast('操作失败：' + (e && e.message ? e.message : e), 'error');
       return { ok: false, reason: 'mutator-error' };
     }
-    const saveRes = await awaitSave(pool, live);
+    let saveRes;
+    try {
+      saveRes = await awaitSave(pool, live, { quiet: !!opts.quiet, allowLive: true });
+    } catch (e) {
+      logError('保存出错，已回滚本次改动', e);
+      rollback();
+      if (!opts.quiet) toast('保存失败：' + (e && e.message ? e.message : e), 'error');
+      return { ok: false, reason: 'save-error' };
+    }
     if (!saveRes.ok) {
       if (saveRes.timedOut) return { ok: false, reason: 'save-timeout' };   // 不回滚，见 awaitSave
       rollback();
       return { ok: false, reason: 'save-failed' };
     }
-    if (!opts.skipBackup) scheduleAutoBackup();
+    if (!opts.skipBackup) {
+      // 删除条目延迟到撤销窗口后才备份，避免备份先于撤销落盘造成不一致
+      if (opts.backupDelayMs) later(scheduleAutoBackup, opts.backupDelayMs);
+      else scheduleAutoBackup();
+    }
     if (!undoGuard && !opts.keepUndo) clearUndoBar();
     return { ok: true };
   }
@@ -2430,7 +2859,8 @@
     const del = G('deleteVariable');
     if (!del) return;
     legacyCleanupInFlight[pool] = true;
-    callWithTimeout(del, [key, poolOption(pool)], 30000, 'deleteVariable').then(() => {
+    callWithTimeout(del, [key, poolOption(pool)], 30000, 'deleteVariable').then((r) => {
+      if (isFailureResult(r)) throw new Error('deleteVariable 返回失败');
       if (legacyCleanupAttempted[pool] === key) {
         legacyCleanupAttempted[pool] = '';
         legacyCleanupPending[pool] = false;
@@ -2442,8 +2872,13 @@
   }
 
   function loadAll() {
+    const prevCard = cardStore;
     globalStore = readStore('global') || emptyStore();
     cardStore = readStore('card');
+    if (cardStore !== prevCard) writeBroken.card = '';
+    noteCommitted('global', globalStore, buildStorePayload('global', globalStore));
+    if (cardStore) noteCommitted('card', cardStore, buildStorePayload('card', cardStore));
+    else committedSnapshot.card = null;
     retryLegacyCleanup('global');
     retryLegacyCleanup('card');
     settings = sanitizeSettings(globalStore.settings);
@@ -2464,6 +2899,7 @@
       logWarn('设置改动保存失败，已回滚内存设置');
       return false;
     }
+    scheduleAutoBackup();   // 拖动位置/隐藏悬浮球/resize 与条目变更一致地备份
     return true;
   }
 
@@ -2478,6 +2914,9 @@
 
   let sendTextareaEverFocused = false;
   let clipboardFallbackSeq = 0;
+  let clipboardSeq = 0;
+  let clipboardChain = Promise.resolve();
+  let clipboardBusy = false;
   function noteSendTextareaFocus() { sendTextareaEverFocused = true; }
 
   function isUsableTextarea(node) {
@@ -2526,18 +2965,36 @@
    * legacy execCommand 路径 finally 移除临时 textarea 并恢复原焦点/选区。
    */
   function copyToClipboard(text, onFail) {
+    // 串行队列：旧复制的异步/legacy 兜底不覆盖新复制（最后一次为准）
+    const mySeq = ++clipboardSeq;
+    const run = () => copyToClipboardInner(text, onFail, mySeq);
+    // 闲时同步执行（保 legacy 同步语义），忙时排队串行
+    const result = clipboardBusy ? clipboardChain.then(run, run) : run();
+    clipboardBusy = true;
+    clipboardChain = Promise.resolve(result).then(
+      () => { clipboardBusy = false; }, () => { clipboardBusy = false; });
+    return result;
+  }
+  function copyToClipboardInner(text, onFail, mySeq) {
     const fail = typeof onFail === 'function' ? onFail : () => toast('复制到剪贴板失败，请手动复制', 'error');
     const legacy = () => {
+      if ((typeof disposed !== 'undefined' && disposed) || mySeq !== clipboardSeq) return false;   // 已被新复制取代/实例卸载
       let ta = null;
       const prevFocus = doc.activeElement || null;
-      const prevSel = prevFocus && typeof prevFocus.selectionStart === 'number'
-        ? [prevFocus.selectionStart, prevFocus.selectionEnd] : null;
+      let prevSel = null;
+      try {
+        if (prevFocus && typeof prevFocus.selectionStart === 'number') {
+          prevSel = [prevFocus.selectionStart, prevFocus.selectionEnd];
+        }
+      } catch (e) { prevSel = null; }
       try {
         ta = doc.createElement('textarea');
         ta.value = text;
+        ta.readOnly = true;   // iOS legacy 复制需要 readOnly + 显式选区
         ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
         doc.body.appendChild(ta);
         ta.select();
+        if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(0, text.length);
         return !!doc.execCommand('copy');
       } catch (e) {
         return false;
@@ -2545,7 +3002,7 @@
         try { if (ta) ta.remove(); } catch (e) { /* ignore */ }
         try {
           if (prevFocus && typeof prevFocus.focus === 'function') {
-            prevFocus.focus();
+            try { prevFocus.focus({ preventScroll: true }); } catch (e) { prevFocus.focus(); }
             if (prevSel && typeof prevFocus.setSelectionRange === 'function') {
               prevFocus.setSelectionRange(prevSel[0], prevSel[1]);
             }
@@ -2707,7 +3164,7 @@
   function getCurrentPersonaNameSafe() {
     try {
       const fn = G('getCurrentPersonaName');
-      if (fn) return fn() || '';
+      if (fn) return safeNameValue(fn(), 'getCurrentPersonaName');
     } catch (e) { /* ignore */ }
     return '';
   }
@@ -2715,10 +3172,10 @@
   /** 点击条目 → 注入 */
   function injectEntry(entry) {
     if (!entry || disposed) return;
-    // 同条目 300ms 防重：防双击穿透/重复注入
-    const nowMs = Date.now();
+    // 同条目 300ms 防重：防双击穿透/重复注入（单调时钟，墙钟回拨不长时封锁）
+    const nowMs = monoNow();
     if (lastInjectGuard.pool === state.pool && lastInjectGuard.id === entry.id
-      && nowMs - lastInjectGuard.at < 300) return;
+      && withinWindow(lastInjectGuard.at, nowMs, 300)) return;
     const parsed = parseContent(entry.content);
     // 纯光标标记条目（内容只有 |）放行：只移动光标/加分隔符
     const pureCursor = !parsed.text && /(^|[^\\])\|/.test(String(entry.content || ''));
@@ -2750,17 +3207,19 @@
     );
     if (!ok) return;
 
-    // 注入计数走 mutateStore 同一事务队列，失败自动回滚
+    // 注入计数走 mutateStore 同一事务队列，失败自动回滚；计数类改动不清撤销条，
+    // 备份独立节流 60 秒合并，连点注入不逐次全量上传
     const entryId = entry.id;
     void mutateStore(pool, (live) => {
       const target = live.entries.find((x) => x.id === entryId);
       if (!target) return;
       target.useCount = (target.useCount || 0) + 1;
-      target.lastUsedAt = Date.now();
-    }, { expectedStore: capturedStore, quiet: true });
-    clearUndoBar();
+      target.lastUsedAt = Math.max(Date.now(), target.lastUsedAt || 0);
+    }, { expectedStore: capturedStore, quiet: true, skipBackup: true, keepUndo: true })
+      .then((res) => { if (res && res.ok) scheduleCountBackup(); });
 
-    log(`注入「${sliceSafe(entry.title || '（无标题）', 80)}」：模式=${mode}，光标=${expanded.cursor}，长度=${expanded.text.length}，内容预览=${JSON.stringify(sliceSafe(expanded.text, 80))}`);
+    // 日志只记标题截断与内容长度，不记注入内容预览（日志可能被粘贴反馈）
+    log(`注入「${sliceSafe(entry.title || '（无标题）', 80)}」：模式=${mode}，光标=${expanded.cursor}，长度=${expanded.text.length}`);
     setStatus(`已注入：${entry.title || '（无标题）'}`);
     if (settings.autoCloseAfterInject) closePanel('inject');
     // 注入不改变 created 顺序，其余排序也不立即重排：跳过全量重渲，避免列表跳动
@@ -2789,6 +3248,7 @@
   max-height: calc(100vh - 60px);
   max-height: min(560px, calc(100vh - 60px));
   max-height: min(560px, calc(100dvh - 60px));
+  max-height: min(560px, calc(var(--rpt-vvh, 100dvh) - 60px));
   display: flex;
   flex-direction: column;
   background: var(--rpt-bg);
@@ -2797,7 +3257,7 @@
   border-radius: 12px;
   box-shadow: 0 12px 40px rgba(0,0,0,.45);
   font: 13px/1.5 "Noto Sans SC","Segoe UI","Microsoft YaHei",sans-serif;
-  overflow: hidden;
+  overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain;
   box-sizing: border-box;
 }
 #${PANEL_ID}.rpt-light {
@@ -2814,17 +3274,18 @@
 #${PANEL_ID} * { box-sizing: border-box; }
 
 #${PANEL_ID} .rpt-head {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 9px 10px; border-bottom: 1px solid var(--rpt-border);
   cursor: grab; user-select: none; flex: 0 0 auto; touch-action: none;
 }
 #${PANEL_ID} .rpt-head.rpt-dragging { cursor: grabbing; }
-#${PANEL_ID} .rpt-brand { font-weight: 600; white-space: nowrap; }
-#${PANEL_ID} .rpt-tabs { display: flex; gap: 4px; flex: 1 1 auto; }
+#${PANEL_ID} .rpt-brand { font-weight: 600; white-space: nowrap; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#${PANEL_ID} .rpt-tabs { display: flex; gap: 4px; flex: 1 1 auto; min-width: 0; }
 #${PANEL_ID} .rpt-tab {
   padding: 3px 9px; border-radius: 999px; cursor: pointer;
   border: 1px solid transparent; background: transparent;
   color: var(--rpt-muted); font: inherit; font-size: 12px; white-space: nowrap;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
 }
 #${PANEL_ID} .rpt-tab:hover:not(:disabled) { background: var(--rpt-hover); }
 #${PANEL_ID} .rpt-tab.rpt-active { background: var(--rpt-accent); color: #fff; }
@@ -2838,7 +3299,7 @@
 #${PANEL_ID} .rpt-icon:hover { background: var(--rpt-hover); color: var(--rpt-fg); }
 
 #${PANEL_ID} .rpt-notice {
-  flex: 0 0 auto; padding: 6px 10px; font-size: 12px;
+  flex: 0 1 auto; min-height: 0; overflow-y: auto; padding: 6px 10px; font-size: 12px;
   color: var(--rpt-fg); background: var(--rpt-card);
   border-bottom: 1px solid var(--rpt-border); line-height: 1.7;
 }
@@ -2851,7 +3312,7 @@
 #${PANEL_ID} .rpt-search:focus { border-color: var(--rpt-accent); }
 
 #${PANEL_ID} .rpt-chips {
-  flex: 0 0 auto; display: flex; gap: 4px; flex-wrap: wrap;
+  flex: 0 1 auto; min-height: 0; display: flex; gap: 4px; flex-wrap: wrap;
   padding: 6px 10px; border-bottom: 1px solid var(--rpt-border);
   max-height: 76px; overflow-y: auto; overscroll-behavior: contain;
 }
@@ -2871,6 +3332,7 @@
 
 #${PANEL_ID} .rpt-list { flex: 1 1 auto; overflow-y: auto; padding: 6px; overscroll-behavior: contain; }
 #${PANEL_ID} .rpt-item {
+  -webkit-touch-callout: none;
   display: flex; align-items: center; gap: 8px;
   padding: 8px 10px; border-radius: 8px; cursor: pointer;
   border: 1px solid transparent;
@@ -2890,6 +3352,7 @@
 #${PANEL_ID} .rpt-item-main { flex: 1 1 auto; min-width: 0; }
 #${PANEL_ID} .rpt-item-title { unicode-bidi: isolate; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #${PANEL_ID} .rpt-item-desc {
+  unicode-bidi: plaintext;
   font-size: 12px; color: var(--rpt-muted); margin-top: 1px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -2897,12 +3360,12 @@
 #${PANEL_ID} .rpt-item:hover .rpt-item-actions,
 #${PANEL_ID} .rpt-item:focus-within .rpt-item-actions,
 #${PANEL_ID} .rpt-item.rpt-selected .rpt-item-actions { opacity: 1; pointer-events: auto; }
-@media (hover: none) {
+@media (hover: none), (pointer: coarse) {
   #${PANEL_ID} .rpt-item-actions { opacity: 1; pointer-events: auto; }
 }
 /* 置顶按钮：已置顶的常显（当状态标记用），未置顶的跟其他操作一起 hover 才显 */
 #${PANEL_ID} .rpt-item-actions .rpt-pin { opacity: .45; filter: grayscale(1); }
-#${PANEL_ID} .rpt-item.rpt-pinned .rpt-item-actions { opacity: 1; }
+#${PANEL_ID} .rpt-item.rpt-pinned .rpt-item-actions { opacity: 1; pointer-events: auto; }
 #${PANEL_ID} .rpt-item.rpt-pinned .rpt-pin { opacity: 1; filter: none; }
 
 #${PANEL_ID} .rpt-undo {
@@ -2939,7 +3402,7 @@
 #${PANEL_ID} .rpt-collapsed { display: none !important; }
 
 #${PANEL_ID} .rpt-logs {
-  flex: 0 0 auto; border-top: 1px solid var(--rpt-border);
+  flex: 0 1 auto; min-height: 0; overscroll-behavior: contain; border-top: 1px solid var(--rpt-border);
   background: var(--rpt-card);
   max-height: 220px; display: flex; flex-direction: column;
 }
@@ -2977,7 +3440,7 @@
   background: rgba(15,23,42,.92); color: #fff;
   border: 1px solid rgba(255,255,255,.2);
   box-shadow: 0 4px 14px rgba(0,0,0,.4);
-  cursor: grab; user-select: none; touch-action: none;
+  cursor: grab; user-select: none; touch-action: none; -webkit-touch-callout: none;
 }
 #${BALL_ID}.rpt-dragging { cursor: grabbing; }
 #${BALL_ID}.rpt-light, #${ENTRY_ID}.rpt-light {
@@ -2989,6 +3452,7 @@
 }
 
 .rpt-modal-mask {
+  overscroll-behavior: contain; touch-action: none;
   position: fixed; top: 0; left: 0; right: 0; bottom: 0; inset: 0; z-index: 99999;
   background: rgba(0,0,0,.5);
   display: flex; align-items: center; justify-content: center;
@@ -3004,7 +3468,7 @@
   --rpt-danger: #c23b37;
   --rpt-key: #333a47;
   --rpt-key-fg: #f0eee8;
-  width: 94vw; max-width: 560px; width: min(560px, 94vw); max-height: 88vh; max-height: 88dvh; overflow: auto;
+  width: 94vw; max-width: 560px; width: min(560px, 94vw); max-height: 88vh; max-height: 88dvh; max-height: calc(var(--rpt-vvh, 100dvh) * 0.88); overflow: auto; overscroll-behavior: contain;
   background: var(--rpt-bg); color: var(--rpt-fg);
   border: 1px solid var(--rpt-border); border-radius: 12px;
   padding: 16px 18px;
@@ -3041,6 +3505,7 @@
   font-size: 12px;
 }
 .rpt-modal .rpt-preview {
+  unicode-bidi: plaintext;
   margin-top: 8px; padding: 8px 10px; border-radius: 8px;
   background: var(--rpt-card); border: 1px dashed var(--rpt-border);
   font-size: 12.5px; word-break: break-all; white-space: pre-wrap;
@@ -3063,14 +3528,15 @@
 .rpt-modal .rpt-btn:disabled { opacity: .5; cursor: default; }
 .rpt-modal .rpt-btn.rpt-primary { background: var(--rpt-accent); border-color: transparent; color: #fff; }
 .rpt-modal .rpt-btn.rpt-danger { background: var(--rpt-danger); border-color: transparent; color: #fff; }
-.rpt-modal .rpt-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.rpt-modal .rpt-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
 .rpt-modal .rpt-row label { flex: 1 1 auto; }
 .rpt-modal select.rpt-input { cursor: pointer; }
 .rpt-modal .rpt-check-list {
-  max-height: 320px; overflow-y: auto; overscroll-behavior: contain; margin-top: 8px;
+  max-height: 320px; max-height: min(320px, 40dvh); overflow-y: auto; overscroll-behavior: contain; margin-top: 8px;
   border: 1px solid var(--rpt-border); border-radius: 8px; padding: 4px;
 }
 .rpt-modal .rpt-check-item {
+  -webkit-touch-callout: none;
   display: flex; align-items: flex-start; gap: 8px;
   padding: 6px 8px; border-radius: 6px; cursor: pointer;
 }
@@ -3080,6 +3546,7 @@
 .rpt-modal .rpt-check-main { min-width: 0; flex: 1 1 auto; }
 .rpt-modal .rpt-check-name { unicode-bidi: isolate; font-weight: 600; }
 .rpt-modal .rpt-check-preview {
+  unicode-bidi: plaintext;
   font-size: 11.5px; color: var(--rpt-muted); margin-top: 1px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
@@ -3103,7 +3570,7 @@
   padding: 10px 12px; margin-top: 4px;
 }
 .rpt-modal .rpt-danger-zone .rpt-hint { margin-top: 8px; }
-.rpt-modal .rpt-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.rpt-modal .rpt-tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
 .rpt-modal .rpt-tab {
   padding: 4px 12px; border-radius: 999px; cursor: pointer; font: inherit; font-size: 12.5px;
   background: var(--rpt-card); color: var(--rpt-muted); border: 1px solid var(--rpt-border);
@@ -3113,9 +3580,13 @@
   #${PANEL_ID} .rpt-brand { display: none; }
   #${PANEL_ID} .rpt-search, .rpt-modal .rpt-input, .rpt-modal .rpt-textarea { font-size: 16px; }
 }
+@media (pointer: coarse) {
+  #${PANEL_ID} .rpt-search, .rpt-modal .rpt-input, .rpt-modal .rpt-textarea { font-size: 16px; }
+}
 @media (max-width: 340px) {
-  #${PANEL_ID} .rpt-tab { padding: 3px 6px; }
+  #${PANEL_ID} .rpt-tab { padding: 3px 6px; font-size: 11px; }
   #${PANEL_ID} .rpt-head { gap: 4px; padding: 8px 6px; }
+  #${PANEL_ID} .rpt-icon { width: 30px; height: 30px; }
 }
 `;
 
@@ -3258,6 +3729,25 @@
    * 关闭上层后恢复下层 DOM，表单/勾选/滚动位置都不丢。
    * 令牌仍唯一：异步回调后关弹窗只关自己那一个，串联确认不会误关新弹窗。
    */
+  // busy 按令牌计数：并发两个异步动作时先完成者不提前解除
+  const modalBusyCounts = new Map();
+  function setModalBusy(token, busy) {
+    const next = Math.max(0, (modalBusyCounts.get(token) || 0) + (busy ? 1 : -1));
+    if (next) modalBusyCounts.set(token, next); else modalBusyCounts.delete(token);
+    if (token === state.openModalToken) { state.openModalBusy = next > 0; return; }
+    const entry = state.modalStack.find((x) => x.token === token);
+    if (entry) entry.busy = next > 0;
+  }
+  /** 内容区异步按钮（导入/清空/恢复等）统一走 busy 标记 */
+  async function runModalBusy(token, fn) {
+    setModalBusy(token, true);
+    try {
+      return await fn();
+    } finally {
+      setModalBusy(token, false);
+    }
+  }
+
   function showModal({ title, contentEl, buttons, wide, onClose, stack, confirmClose, initialFocus }) {
     const prevFocus = doc.activeElement || null;
     if (state.openModalEl && stack) {
@@ -3268,6 +3758,7 @@
         token: state.openModalToken,
         onClose: state.openModalOnClose,
         confirmClose: state.openModalConfirmClose,
+        busy: state.openModalBusy,
         prevFocus: state.modalPrevFocus,
       });
     } else if (state.openModalEl) {
@@ -3296,13 +3787,16 @@
         if (btn.disabled) return;
         if (!b.onClick) { requestCloseModal(token); return; }
         for (const s of btnEls) s.disabled = true;
+        setModalBusy(token, true);
         let ok = true;
         try {
           ok = (await b.onClick()) !== false;
         } catch (e) {
           logError('弹窗按钮回调出错', e);
+          toast('操作失败：' + (e && e.message ? e.message : e), 'error');
           ok = false;
         } finally {
+          setModalBusy(token, false);
           for (const s of btnEls) s.disabled = false;
         }
         if (ok !== false) closeModal(token);
@@ -3313,11 +3807,27 @@
     if (buttonList.length) box.appendChild(actions);
 
     const mask = el('div', { id: MODAL_ID, class: 'rpt-modal-mask' }, box);
-    mask.addEventListener('mousedown', (e) => { if (e.target === mask) requestCloseModal(token); });
+    // 遮罩关闭：按下与松手都在遮罩上才关（拖选/双击第二下误触不关）
+    let maskDownOnMask = false;
+    mask.addEventListener('mousedown', (e) => { maskDownOnMask = e.target === mask; });
+    mask.addEventListener('click', (e) => {
+      if (maskDownOnMask && e.target === mask) requestCloseModal(token);
+      maskDownOnMask = false;
+    });
+    // 拖文件/链接到弹窗不整页导航；文本拖入输入框不拦
+    const guardDrop = (e) => {
+      const types = e.dataTransfer && e.dataTransfer.types;
+      const isFile = types && [...types].includes('Files');
+      const editable = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA');
+      if (isFile || !editable) e.preventDefault();
+    };
+    mask.addEventListener('dragover', guardDrop);
+    mask.addEventListener('drop', guardDrop);
     doc.body.appendChild(mask);
     applyTheme(box);
     state.openModalEl = mask;
     state.openModalToken = token;
+    state.openModalBusy = false;
     state.openModalOnClose = typeof onClose === 'function' ? onClose : null;
     state.openModalConfirmClose = typeof confirmClose === 'function' ? confirmClose : null;
     state.modalPrevFocus = prevFocus && !mask.contains(prevFocus) ? prevFocus : null;
@@ -3340,15 +3850,17 @@
       if (idx < 0) return;
       const [entry] = state.modalStack.splice(idx, 1);
       if (entry.el) entry.el.remove();
-      if (entry.onClose) { try { entry.onClose(); } catch (e) { /* ignore */ } }
+      if (entry.onClose) { try { entry.onClose(); } catch (e) { logWarn('弹窗 onClose 回调出错', e); } }
       return;
     }
     if (!state.openModalEl) return;
+    modalBusyCounts.delete(state.openModalToken);
     const cb = state.openModalOnClose;
     const prevFocus = state.modalPrevFocus;
     state.openModalEl.remove();
     state.openModalEl = null;
     state.openModalToken = 0;
+    state.openModalBusy = false;
     state.openModalOnClose = null;
     state.openModalConfirmClose = null;
     state.modalPrevFocus = null;
@@ -3358,13 +3870,14 @@
       under.el.id = MODAL_ID;
       state.openModalEl = under.el;
       state.openModalToken = under.token;
+      state.openModalBusy = !!under.busy;
       state.openModalOnClose = under.onClose;
       state.openModalConfirmClose = under.confirmClose;
       state.modalPrevFocus = under.prevFocus;
       applyTheme(under.el.querySelector('.rpt-modal'));
     }
     if (cb) {
-      try { cb(); } catch (e) { /* ignore */ }
+      try { cb(); } catch (e) { logWarn('弹窗 onClose 回调出错', e); }
     }
     // onClose 可能又打开/关闭弹窗；只有当前状态稳定时才恢复焦点
     if (under && state.openModalEl === under.el) restoreFocus(prevFocus);
@@ -3375,10 +3888,14 @@
   function requestCloseModal(token) {
     if (typeof token !== 'number') token = state.openModalToken;
     if (!state.openModalEl || token !== state.openModalToken) return;
+    if (state.openModalBusy) return;   // 保存/导入进行中：Esc/遮罩不关，免得孤儿确认框/重复导入
     let message = '';
     try {
       message = state.openModalConfirmClose ? state.openModalConfirmClose() : '';
-    } catch (e) { message = ''; }
+    } catch (e) {
+      logWarn('弹窗关闭确认检查出错，按需确认处理', e);
+      message = '内容可能已经修改但还没有保存，关闭会丢弃这些修改。';
+    }
     if (!message) { closeModal(token); return; }
     void askConfirm('放弃未保存的修改？', String(message), {
       danger: true, okText: '放弃修改', cancelText: '继续编辑', stack: true,
@@ -3484,6 +4001,15 @@
       el('button', { class: 'rpt-btn', text: '批量导入', dataset: { act: 'import' }, type: 'button' }),
     ]);
 
+    // 拖文件/链接到面板不整页导航；文本拖入搜索框不拦
+    const guardPanelDrop = (e) => {
+      const types = e.dataTransfer && e.dataTransfer.types;
+      const isFile = types && [...types].includes('Files');
+      const editable = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA');
+      if (isFile || !editable) e.preventDefault();
+    };
+    panel.addEventListener('dragover', guardPanelDrop);
+    panel.addEventListener('drop', guardPanelDrop);
     panel.appendChild(head);
     panel.appendChild(searchRow);
     panel.appendChild(chipsRow);
@@ -3495,12 +4021,17 @@
 
     // 拖动（面板被外部移除后重建时，先清上一轮的拖动监听）
     clearPanelDragListeners();
-    makeDraggable(panel, head, (pos) => {
+    makeDraggable(panel, head, (pos, startPos) => {
       const oldPos = settings.panelPosition;
       void persistSettingsChange(
         (st) => { st.panelPosition = pos; },
         (st) => { if (st.panelPosition === pos) st.panelPosition = oldPos; },
-      );
+      ).then((ok) => {
+        if (!ok && startPos) {   // 保存失败：DOM 位置恢复到拖动前，与存储一致
+          panel.style.left = startPos.x + 'px';
+          panel.style.top = startPos.y + 'px';
+        }
+      });
     });
 
     // 头部按钮
@@ -3583,7 +4114,18 @@
       searchInput.value = '';
       state.keyword = '';
     };
+    searchInput.setAttribute('enterkeyhint', 'search');
     searchInput.addEventListener('input', (e) => {
+      if (e.isComposing) return;   // 组字期间只记值，compositionend 后再渲染
+      const v = e.target.value;
+      clearLater(searchTimer);
+      searchTimer = later(() => {
+        searchTimer = null;
+        state.keyword = v;
+        renderList();
+      }, 120);
+    });
+    searchInput.addEventListener('compositionend', (e) => {
       const v = e.target.value;
       clearLater(searchTimer);
       searchTimer = later(() => {
@@ -3602,6 +4144,12 @@
     list.addEventListener('click', (e) => {
       const item = e.target.closest('.rpt-item');
       if (!item) return;
+      // 拖选标题文本松手不误注入（选区非折叠且锚点在列表内）
+      try {
+        const sel = host.getSelection && host.getSelection();
+        if (sel && !sel.isCollapsed && sel.anchorNode && list.contains(sel.anchorNode)
+          && !e.target.closest('[data-act]')) return;
+      } catch (err) { /* ignore */ }
       const id = item.dataset.id;
       const actBtn = e.target.closest('[data-act]');
       if (actBtn) {
@@ -3673,13 +4221,18 @@
     if (!row) return;
     const entries = currentEntries();
     const groups = entryGroups(entries);
+    // 计数与筛选同口径：按 compareKey 建键（NPC/npc 算同一组），未分组键为 ''
     const counts = new Map();
     for (const e of entries) {
       const g = typeof e.group === 'string' ? e.group.trim() : '';
-      counts.set(g, (counts.get(g) || 0) + 1);
+      const key = g ? compareKey(g) : '';
+      counts.set(key, (counts.get(key) || 0) + 1);
     }
     // 当前筛选已被删光（包括「未分组」被清零）时回到「全部」
-    if (state.groupFilter != null && !counts.get(state.groupFilter)) state.groupFilter = null;
+    if (state.groupFilter != null
+      && !counts.get(state.groupFilter ? compareKey(state.groupFilter) : '')) {
+      state.groupFilter = null;
+    }
     const wasCollapsed = row.classList.contains('rpt-collapsed');
     if (!groups.length && state.groupFilter == null) {
       row.classList.add('rpt-collapsed');
@@ -3693,24 +4246,31 @@
       : undefined;
     row.classList.remove('rpt-collapsed');
     row.textContent = '';
+    const chipActive = (value) => (value == null
+      ? state.groupFilter == null
+      : state.groupFilter != null && compareKey(state.groupFilter) === compareKey(value));
     const mkChip = (label, value) => {
       const chip = el('button', {
-        class: `rpt-chip${state.groupFilter === value ? ' rpt-active' : ''}`,
+        class: `rpt-chip${chipActive(value) ? ' rpt-active' : ''}`,
         text: label,
         type: 'button',
-        'aria-pressed': state.groupFilter === value ? 'true' : 'false',
+        'aria-pressed': chipActive(value) ? 'true' : 'false',
       });
       if (value != null) chip.dataset.group = value;
       return chip;
     };
     const frag = doc.createDocumentFragment();
     frag.appendChild(mkChip(`全部 ${entries.length}`, null));
-    for (const g of groups) frag.appendChild(mkChip(`${g} ${counts.get(g) || 0}`, g));
+    for (const g of groups.slice(0, 100)) frag.appendChild(mkChip(`${g} ${counts.get(compareKey(g)) || 0}`, g));
     if (counts.get('')) frag.appendChild(mkChip(`未分组 ${counts.get('')}`, ''));
     row.appendChild(frag);
     if (focusGroup !== undefined) {
       const next = [...row.querySelectorAll('.rpt-chip')]
-        .find((c) => (c.dataset.group === undefined ? null : c.dataset.group) === focusGroup);
+        .find((c) => {
+          const v = c.dataset.group === undefined ? null : c.dataset.group;
+          if (v == null || focusGroup == null) return v === focusGroup;
+          return compareKey(v) === compareKey(focusGroup);
+        });
       if (next) focusNode(next);
     }
     if (wasCollapsed) clampPanelToViewport();
@@ -3728,11 +4288,11 @@
       'aria-label': entry.title || '（无标题）',
     }, [
       el('div', { class: 'rpt-item-main' }, [
-        el('div', { class: 'rpt-item-title' }, [
+        el('div', { class: 'rpt-item-title', dir: 'auto' }, [
           entry.title || '（无标题）',
           entry.group ? el('span', { class: 'rpt-group-tag', text: entry.group }) : null,
         ]),
-        entry.desc ? el('div', { class: 'rpt-item-desc', title: entry.desc, text: entry.desc }) : null,
+        entry.desc ? el('div', { class: 'rpt-item-desc', dir: 'auto', title: entry.desc, text: entry.desc }) : null,
       ]),
       el('div', { class: 'rpt-item-actions' }, [
         el('button', {
@@ -3776,15 +4336,18 @@
   }
   function scheduleListChunks(token) {
     if (listRender.rendered >= listRender.entries.length) return;
+    let done = false;
     const step = () => {
-      if (token !== listRender.token || !isActiveInstance()) return;
+      if (done) return;
+      done = true;
+      if (token !== listRender.token || !isActiveInstance() || !panelOpen()) return;
       appendListChunk();
       scheduleListChunks(token);
     };
+    // idle 与兜底 timer 竞速：requestIdleCallback 不回调时列表也能续渲
     try {
       if (typeof host.requestIdleCallback === 'function') {
         host.requestIdleCallback(step, { timeout: 500 });
-        return;
       }
     } catch (e) { /* 落到定时器 */ }
     later(step, 50);
@@ -3912,7 +4475,7 @@
   /* ---------- 删除撤销 ---------- */
   // undoGuard: 删除/撤销自身走 mutateStore 时挡住「新操作清撤销条」的逻辑
   let undoGuard = false;
-  let undoState = null;   // { pool, entry, index, timer }
+  let undoState = null;   // { pool, store, entry, index, timer }（带池身份，切卡后撤销不写新卡）
 
   function clearUndoBar() {
     if (undoState && undoState.timer) clearLater(undoState.timer);
@@ -3936,15 +4499,24 @@
     clampPanelToViewport();
     undoState = {
       pool,
+      store: pool === 'card' ? cardStore : globalStore,
       entry: JSON.parse(JSON.stringify(entry)),
       index,
+      startedMono: monoNow(),
       timer: later(clearUndoBar, 6000),
     };
   }
 
   async function undoDelete() {
     if (!undoState) return;
-    const { pool, entry, index } = undoState;
+    // 定时器在后台可能被节流，过期校验以单调时钟为准
+    if (!withinWindow(undoState.startedMono, monoNow(), 6000)) {
+      clearUndoBar();
+      setStatus('撤销已过期（超过 6 秒）');
+      toast('撤销已过期（超过 6 秒）', 'warning');
+      return;
+    }
+    const { pool, store: undoStore, entry, index } = undoState;
     clearUndoBar();
     undoGuard = true;
     try {
@@ -3954,7 +4526,7 @@
         const at = clamp(index, 0, live.entries.length);
         live.entries.splice(at, 0, normalizeEntry(entry));
         restored = true;
-      });
+      }, undoStore ? { expectedStore: undoStore } : {});
       if (res.ok && restored) {
         renderAll();
         setStatus(`已恢复：${entry.title || '（无标题）'}`);
@@ -3971,6 +4543,7 @@
   function renderAll() {
     renderTabs();
     renderList();
+    if (panelOpen()) clampPanelToViewport();   // 内容变高后底栏不出屏
   }
 
   function setStatus(text) {
@@ -4023,9 +4596,14 @@
 
   /** 把日志拼成可粘贴的纯文本 */
   function logsToText() {
+    const nowDate = new Date();
+    const offsetMin = -nowDate.getTimezoneOffset();
+    const offsetSign = offsetMin < 0 ? '-' : '+';
+    const offsetText = `UTC${offsetSign}${String(Math.floor(Math.abs(offsetMin) / 60)).padStart(2, '0')}`
+      + `:${String(Math.abs(offsetMin) % 60).padStart(2, '0')}`;
     const header = [
       `企鹅提词板 v${SCRIPT_VERSION}`,
-      `导出时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`,
+      `导出时间：${nowDate.toLocaleString('zh-CN', { hour12: false })}（${offsetText}）`,
       `环境：SillyTavern ${safeVersion('getTavernVersion')} / 酒馆助手 ${safeVersion('getTavernHelperVersion')}`,
       `条目：本卡 ${cardStore ? cardStore.entries.length : '不可用'} 条，通用 ${globalStore ? globalStore.entries.length : '?'} 条`,
       `设置：${settingsSummary()}`,
@@ -4108,7 +4686,8 @@
       toast('检测到另一个企鹅提词板实例在运行，请到脚本库只保留一个', 'error');
       return;
     }
-    if (mutatePendingCount === 0 && savePendingCount === 0) {
+    if (mutatePendingCount === 0 && savePendingCount === 0
+      && !modalOpen() && !restoreInFlight && !backupInFlight) {
       const keepPool = state.pool;
       const keepPinned = state.poolPinned;
       const keepKeyword = state.keyword;
@@ -4120,7 +4699,7 @@
     // 400ms 防重开只针对「点击外部关闭后同一次点击又触发入口」；
     // 主动关闭/快捷键/悬浮球重开不受影响
     if (!force && state.lastClosedSource === 'outside'
-      && Date.now() - state.lastClosedAt < 400) return;
+      && withinWindow(state.lastClosedAtMono, monoNow(), 400)) return;
 
     const wasOpen = panelOpen();
     if (!wasOpen) {
@@ -4138,15 +4717,25 @@
     panel.style.visibility = '';
     const search = panel.querySelector('.rpt-search');
     if (search && search.value !== state.keyword) search.value = state.keyword;
-    focusNode(search || panel);
+    const logBox = panel.querySelector('.rpt-logs');
+    if (logBox && !logBox.classList.contains('rpt-collapsed') && !modalOpen()) {
+      logErrorCount = 0;   // 面板打开且日志区可见：算看过了
+      renderLogButton();
+    }
+    // 触摸设备不自动聚焦搜索框，避免弹软键盘遮挡
+    let coarse = false;
+    try { coarse = !!(host.matchMedia && host.matchMedia('(pointer: coarse)').matches); } catch (e) { /* ignore */ }
+    if (!coarse) focusNode(search || panel);
   }
 
   function closePanel(source) {
+    listRender.token++;   // 关面板即停分片渲染
     const panel = doc.getElementById(PANEL_ID);
     const active = doc.activeElement;
     const focusInside = !!(panel && active && panel.contains(active));
     if (panel) panel.classList.add('rpt-hidden');
     state.lastClosedAt = Date.now();
+    state.lastClosedAtMono = monoNow();
     state.lastClosedSource = source || '';
     const prevFocus = state.panelPrevFocus;
     state.panelPrevFocus = null;
@@ -4189,11 +4778,11 @@
       dragging = true; moved = false;
       target.classList.add('rpt-dragging');
     };
-    const move = (x, y) => {
+    const move = (x, y, threshold) => {
       if (!dragging) return;
       const dx = x - sx;
       const dy = y - sy;
-      if (!moved && Math.hypot(dx, dy) < 4) return;
+      if (!moved && Math.hypot(dx, dy) < (threshold || 4)) return;
       moved = true;
       const w = target.offsetWidth;
       const h = target.offsetHeight;
@@ -4208,13 +4797,17 @@
         onEnd({
           x: parseFloat(target.style.left) || 0,
           y: parseFloat(target.style.top) || 0,
-        });
+        }, { x: ox, y: oy });
       }
       // 拖动结束后紧跟的 click 要拦掉，否则会误触发点击
       if (moved) {
         const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
         onDrag(doc, 'click', swallow, { capture: true, once: true });
-        later(() => doc.removeEventListener('click', swallow, { capture: true }), 0);
+        later(() => {
+          doc.removeEventListener('click', swallow, { capture: true });
+          // 登记回收：swallow 用完即从登记表摘掉，不累积
+          panelDragListeners = panelDragListeners.filter((x) => x[2] !== swallow);
+        }, 0);
       }
     };
 
@@ -4224,7 +4817,10 @@
       e.preventDefault();
       begin(e.clientX, e.clientY);
     });
-    onDrag(doc, 'mousemove', (e) => move(e.clientX, e.clientY));
+    onDrag(doc, 'mousemove', (e) => {
+      if (dragging && e.buttons === 0) { end(); return; }   // 窗外松手 mouseup 丢失
+      move(e.clientX, e.clientY, 4);
+    });
     onDrag(doc, 'mouseup', end);
     onDrag(doc, 'touchcancel', end);
     onDrag(host, 'blur', end);
@@ -4236,7 +4832,7 @@
     }, { passive: true });
     onDrag(doc, 'touchmove', (e) => {
       const t = e.touches[0];
-      if (t) move(t.clientX, t.clientY);
+      if (t) move(t.clientX, t.clientY, 8);   // 触摸阈值 8px，鼠标 4px
     }, { passive: true });
     onDrag(doc, 'touchend', end);
   }
@@ -4282,12 +4878,14 @@
     let sx = 0; let sy = 0; let ox = 0; let oy = 0;
     let dragging = false;
     let moved = false;
+    let touchEndAt = 0;
+    let lastMovedAt = 0;
 
-    const move = (x, y) => {
+    const move = (x, y, threshold) => {
       if (!dragging) return;
       const dx = x - sx;
       const dy = y - sy;
-      if (!moved && Math.hypot(dx, dy) < 4) return;
+      if (!moved && Math.hypot(dx, dy) < (threshold || 4)) return;
       moved = true;
       ball.style.left = clamp(ox + dx, 8, Math.max(8, viewportW() - size - 8)) + 'px';
       ball.style.top = clamp(oy + dy, 8, Math.max(8, viewportH() - size - 8)) + 'px';
@@ -4297,7 +4895,9 @@
       dragging = false;
       ball.classList.remove('rpt-dragging');
       if (moved) {
+        lastMovedAt = monoNow();
         const oldPos = settings.ballPosition;
+        const startPos = { x: ox, y: oy };
         const newPos = {
           x: parseFloat(ball.style.left) || 0,
           y: parseFloat(ball.style.top) || 0,
@@ -4305,7 +4905,12 @@
         void persistSettingsChange(
           (st) => { st.ballPosition = newPos; },
           (st) => { if (st.ballPosition === newPos) st.ballPosition = oldPos; },
-        );
+        ).then((ok) => {
+          if (!ok) {
+            ball.style.left = startPos.x + 'px';
+            ball.style.top = startPos.y + 'px';
+          }
+        });
         later(() => { moved = false; }, 120);
       }
     };
@@ -4318,10 +4923,14 @@
 
     ball.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
+      if (monoNow() - touchEndAt < 300) return;   // 触摸后的兼容鼠标事件不重置 moved
       e.preventDefault();
       begin(e.clientX, e.clientY);
     });
-    onBall(doc, 'mousemove', (e) => move(e.clientX, e.clientY));
+    onBall(doc, 'mousemove', (e) => {
+      if (dragging && e.buttons === 0) { end(); return; }
+      move(e.clientX, e.clientY, 4);
+    });
     onBall(doc, 'mouseup', end);
     onBall(doc, 'touchcancel', end);
     onBall(host, 'blur', end);
@@ -4332,24 +4941,27 @@
     }, { passive: true });
     onBall(doc, 'touchmove', (e) => {
       const t = e.touches[0];
-      if (t) move(t.clientX, t.clientY);
+      if (t) move(t.clientX, t.clientY, 8);
     }, { passive: true });
-    onBall(doc, 'touchend', end);
+    onBall(doc, 'touchend', () => { touchEndAt = monoNow(); end(); });
 
     ball.addEventListener('click', (e) => {
       if (moved) return;
+      if (lastMovedAt && monoNow() - lastMovedAt < 350) return;
       e.stopPropagation();
-      togglePanel();
+      togglePanel(true);   // 入口主动点击不受 400ms 防重开影响
     });
     ball.addEventListener('keydown', (e) => {
+      if (e.repeat) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
       e.stopPropagation();
-      togglePanel();
+      togglePanel(true);
     });
 
     ball.addEventListener('contextmenu', (e) => {
       e.preventDefault();
+      if (moved || dragging) return;   // 拖动中长按停顿不弹隐藏确认
       // 右键是唯一的"破坏性"入口，加一次确认，避免误触后找不到入口
       let yes = true;
       try {
@@ -4361,8 +4973,10 @@
       void persistSettingsChange(
         (st) => { st.showFloatingBall = false; },
         (st) => { st.showFloatingBall = true; },
-      ).then((ok) => { if (!ok) buildBall(); });
-      toast('悬浮球已隐藏，可在设置里重新开启');
+      ).then((ok) => {
+        if (!ok) { buildBall(); return; }
+        toast('悬浮球已隐藏，可在设置里重新开启');   // 确认落盘后才报成功
+      });
     });
 
     doc.body.appendChild(ball);
@@ -4380,19 +4994,16 @@
       id: 'rpt-editor-title',
       class: 'rpt-input', type: 'text', placeholder: '例如：徐渭',
       value: editing ? editing.title : '',
-      maxlength: String(LIMITS.entryTitle),
     });
     const descInput = el('input', {
       id: 'rpt-editor-desc',
-      class: 'rpt-input', type: 'text', placeholder: '例如：{{user}}，冷漠剑客（只给自己看，不会注入）',
+      class: 'rpt-input', type: 'text', placeholder: '例如：{{user}}，冷漠剑客（不注入；随本卡分享/导出/备份带走）',
       value: editing ? editing.desc : '',
-      maxlength: String(LIMITS.entryDesc),
     });
     const contentArea = el('textarea', {
       id: 'rpt-editor-content',
       class: 'rpt-textarea',
       placeholder: '例如：徐渭：“|”',
-      maxlength: String(LIMITS.entryContent),
     });
     contentArea.value = editing ? editing.content : '';
 
@@ -4401,13 +5012,12 @@
       id: 'rpt-editor-group',
       class: 'rpt-input', type: 'text', placeholder: '例如：NPC、常用格式（留空 = 未分组）',
       value: editing ? (editing.group || '') : (state.groupFilter || ''),
-      maxlength: '30',
       list: 'rpt-group-suggestions',
     });
     const groupList = el('datalist', { id: 'rpt-group-suggestions' },
-      entryGroups(store.entries).map((g) => el('option', { value: g })));
+      entryGroups(store.entries).slice(0, 100).map((g) => el('option', { value: g })));
 
-    const preview = el('div', { class: 'rpt-preview' });
+    const preview = el('div', { class: 'rpt-preview', dir: 'auto' });
     const renderPreview = () => {
       const raw = contentArea.value;
       if (!raw) {
@@ -4436,7 +5046,7 @@
         titleInput,
       ]),
       el('div', { class: 'rpt-field' }, [
-        el('label', { class: 'rpt-label', for: 'rpt-editor-desc', text: '描述（只给自己看，不会注入）' }),
+        el('label', { class: 'rpt-label', for: 'rpt-editor-desc', text: '描述（不注入；随本卡分享/导出/备份带走）' }),
         descInput,
       ]),
       el('div', { class: 'rpt-field' }, [
@@ -4461,51 +5071,91 @@
           ' / ',
           el('kbd', { text: '{{user}}' }),
           ' 注入时展开为当前角色名 / 人设名（只展开注入内容）。',
+          el('br'),
+          `注入内容留空保存时自动填「标题：“|”」。长度上限：标题 ${LIMITS.entryTitle} 字、描述 ${LIMITS.entryDesc} 字、注入内容 ${LIMITS.entryContent} 字、分组 30 字，超限保存时会明示拒绝（不会静默截断）。字面反斜杠写 `,
+          el('kbd', { text: '\\\\' }),
+          '，字面占位符写 ',
+          el('kbd', { text: '\\{{char}}' }),
+          '（注入时去掉反斜杠、不展开）。',
         ]),
         preview,
       ]),
     ]);
 
     const save = async () => {
-      const title = stripInvisible(titleInput.value).trim();
-      if (!title) { toast('标题不能为空（纯零宽/不可见字符不算标题）', 'warning'); return false; }
-      if (title.length > LIMITS.entryTitle || descInput.value.length > LIMITS.entryDesc
-        || contentArea.value.length > LIMITS.entryContent) {
+      // 入口一次性捕获全部字段：保存进行中改表单不会一半快照一半现读
+      const captured = {
+        title: stripInvisible(titleInput.value).trim(),
+        desc: descInput.value,
+        content: contentArea.value,
+        group: groupInput.value,
+      };
+      const title = captured.title;
+      if (!title) {
+        logWarn('条目保存被拒绝：标题为空或纯不可见字符');
+        toast('标题不能为空（纯零宽/不可见字符不算标题）', 'warning');
+        return false;
+      }
+      if (title.length > LIMITS.entryTitle || captured.desc.length > LIMITS.entryDesc
+        || captured.content.length > LIMITS.entryContent) {
+        logWarn('条目保存被拒绝：超过长度上限');
         toast(`条目太长：标题最多 ${LIMITS.entryTitle} 字、描述 ${LIMITS.entryDesc} 字、注入内容 ${LIMITS.entryContent} 字`, 'warning');
         return false;
       }
       // 注入内容留空时按设计自动填默认模板，而不是拦着不让存
-      const content = contentArea.value.trim() ? contentArea.value : defaultContent(title);
+      const content = captured.content.trim() ? captured.content : defaultContent(title);
 
       if (!storeStillValid(state.pool, store)) return false;
 
       const editingId = editing ? editing.id : null;
-      const res = await mutateStore(state.pool, (live) => {
-        if (editingId) {
-          const target = live.entries.find((x) => x.id === editingId);
-          if (!target) throw new Error('条目已不存在，可能已被删除');
-          target.title = title;
-          target.desc = stripInvisible(descInput.value);
-          target.content = stripInvisible(content, true);
-          target.group = sliceSafe(stripInvisible(groupInput.value).trim(), 30);
-          target.updatedAt = Date.now();
-        } else {
-          const titles = live.entries.map((x) => x.title);
-          live.entries.push(normalizeEntry({
-            id: newId(),
-            title: uniqueTitle(title, titles),
-            desc: descInput.value,
-            content,
-            group: groupInput.value.trim(),
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          }));
-        }
-      });
+      const originalTitle = editing ? editing.title : '';
+      let finalTitle = title;
+      const controls = [titleInput, descInput, groupInput, contentArea];
+      for (const c of controls) c.disabled = true;
+      let res;
+      try {
+        res = await mutateStore(state.pool, (live) => {
+          if (editingId) {
+            const target = live.entries.find((x) => x.id === editingId);
+            if (!target) throw new Error('条目已不存在，可能已被删除');
+            // 改名与新建同口径：同池重名自动改名并明示；标题没改时不因既有重名被迫改名
+            if (compareKey(title) !== compareKey(originalTitle)) {
+              finalTitle = createTitleAllocator(
+                live.entries.filter((x) => x.id !== editingId).map((x) => x.title),
+              )(title);
+            }
+            target.title = finalTitle;
+            target.desc = stripInvisible(captured.desc);
+            target.content = stripInvisible(content, true);
+            target.group = sliceSafe(stripInvisible(captured.group).trim(), 30).trim();
+            target.updatedAt = Date.now();
+          } else {
+            finalTitle = uniqueTitle(title, live.entries.map((x) => x.title));
+            live.entries.push(normalizeEntry({
+              id: newId(),
+              title: finalTitle,
+              desc: captured.desc,
+              content,
+              group: captured.group.trim(),
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            }));
+          }
+        });
+      } finally {
+        for (const c of controls) c.disabled = false;
+      }
 
       if (res.ok) {
         renderAll();
-        setStatus(editingId ? '已保存修改' : '已新建条目');
+        if (finalTitle !== title) {
+          setStatus(editingId
+            ? `已保存修改，标题重名已改名为「${finalTitle}」`
+            : `已新建条目「${finalTitle}」（标题重名已自动改名）`);
+          toast(`标题「${title}」已存在，已改名为「${finalTitle}」`, 'warning');
+        } else {
+          setStatus(editingId ? '已保存修改' : '已新建条目');
+        }
       }
       return res.ok;
     };
@@ -4539,7 +5189,7 @@
       contentEl: el('div', {}, [
         '确定要删除「',
         el('b', { text: entry.title || '（无标题）' }),
-        '」吗？删除后 6 秒内可以在面板里撤销。',
+        '」吗？删除后 6 秒内且未做其他改动时，可以在面板里撤销。',
       ]),
       buttons: [
         { text: '取消' },
@@ -4554,7 +5204,7 @@
             try {
               res = await mutateStore(state.pool, (live) => {
                 live.entries = live.entries.filter((x) => x.id !== id);
-              });
+              }, { backupDelayMs: 6000 });
             } finally {
               undoGuard = false;
             }
@@ -4580,26 +5230,44 @@
     const o = opts || {};
     const names = [];
     const pushBinds = (binds) => {
-      if (binds && binds.primary) names.push(binds.primary);
-      if (binds && Array.isArray(binds.additional)) names.push(...binds.additional);
+      // 异型返回（字符串/数组）不静默当空：字符串当单书名、数组当书名列表，其余记 notes
+      if (typeof binds === 'string' && binds) { names.push(binds); return; }
+      if (Array.isArray(binds)) { names.push(...binds.filter((x) => typeof x === 'string')); return; }
+      if (!binds || typeof binds !== 'object') {
+        if (binds != null) notes.push('世界书绑定返回形态异常，已跳过');
+        return;
+      }
+      if (typeof binds.primary === 'string' && binds.primary) names.push(binds.primary);
+      if (Array.isArray(binds.additional)) names.push(...binds.additional);
+      else if (typeof binds.additional === 'string' && binds.additional) names.push(binds.additional);
     };
     const fnChar = G('getCharWorldbookNames');
-    if (fnChar) {
+    if (!fnChar) {
+      logWarn('getCharWorldbookNames 接口缺失，无法读取角色卡/群成员世界书绑定');
+      notes.push('角色卡世界书绑定接口不可用（getCharWorldbookNames 缺失）');
+      if (Array.isArray(o.groupMembers) && o.groupMembers.length) {
+        notes.push('群成员世界书绑定未扫描（接口缺失）');
+      }
+    } else {
       try {
         pushBinds(await callWithTimeout(fnChar, ['current'], 30000, 'getCharWorldbookNames'));
       } catch (e) {
-        logError('读取角色卡世界书绑定失败', e);
+        logWarn('读取角色卡世界书绑定失败', e);
         notes.push('角色卡世界书绑定读取失败');
       }
     }
     if (o.includeChat) {
       const fnChatWb = G('getChatWorldbookName');
-      if (fnChatWb) {
+      if (!fnChatWb) {
+        logWarn('getChatWorldbookName 接口缺失，聊天世界书未扫描');
+        notes.push('聊天世界书接口不可用（getChatWorldbookName 缺失）');
+      } else {
         try {
           const chatWb = await callWithTimeout(fnChatWb, ['current'], 30000, 'getChatWorldbookName');
-          if (chatWb) names.push(chatWb);
+          if (typeof chatWb === 'string' && chatWb) names.push(chatWb);
+          else if (chatWb != null && chatWb !== '') notes.push('聊天世界书返回形态异常，已跳过');
         } catch (e) {
-          logError('读取聊天世界书失败', e);
+          logWarn('读取聊天世界书失败', e);
           notes.push('聊天世界书读取失败');
         }
       }
@@ -4617,10 +5285,15 @@
     }
     if (o.includeGlobal) {
       const fnGlobal = G('getGlobalWorldbookNames');
-      if (fnGlobal) {
+      if (!fnGlobal) {
+        logWarn('getGlobalWorldbookNames 接口缺失，全局世界书未扫描');
+        notes.push('全局世界书接口不可用（getGlobalWorldbookNames 缺失）');
+      } else {
         try {
           const g = await callWithTimeout(fnGlobal, [], 30000, 'getGlobalWorldbookNames');
           if (Array.isArray(g)) names.push(...g);
+          else if (typeof g === 'string' && g) names.push(g);
+          else if (g != null) notes.push('全局世界书列表返回形态异常，已跳过');
         } catch (e) {
           logWarn('读取全局世界书列表失败', e);
           notes.push('全局世界书列表读取失败');
@@ -4628,6 +5301,26 @@
       }
     }
     return [...new Set(names.filter((n) => typeof n === 'string' && n))];
+  }
+
+  /** 世界书条目异型返回归一化：数组 / {entries:[...]} / 单对象；其余返回 null 表示形态异常 */
+  function normalizeWorldbookEntries(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object' && Array.isArray(raw.entries)) return raw.entries;
+    if (raw && typeof raw === 'object' && (raw.name != null || raw.content != null)) return [raw];
+    return null;
+  }
+  /** 聊天消息异型返回归一化：数组 / 单对象；其余 null */
+  function normalizeChatMessages(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object' && (raw.message != null || raw.name != null)) return [raw];
+    return null;
+  }
+  /** 楼层号归一化：数字 / 数字字符串显式转换，其余 NaN */
+  function normalizeMessageId(raw) {
+    if (typeof raw === 'number') return raw;
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+    return NaN;
   }
 
   function openImportDialog() {
@@ -4734,15 +5427,15 @@
         return tags;
       };
 
-      const matchesFilter = (c, kw) => {
-        if (!kw) return true;
+      const matchesFilter = (c, kwKey) => {
+        if (!kwKey) return true;
         const blob = searchKey(`${c.name} ${(c.aliases || []).join(' ')} ${c.preview || ''} ${sourceTags(c).join(' ')}`);
-        return blob.includes(searchKey(kw));
+        return blob.includes(kwKey);
       };
 
       const renderCandidates = () => {
         listBox.textContent = '';
-        const kw = String(filterInput.value || '').trim().toLowerCase();
+        const kw = searchKey(String(filterInput.value || '').trim());
         const shown = candidates.filter((c) => matchesFilter(c, kw));
 
         if (!shown.length) {
@@ -4761,7 +5454,7 @@
             else checked.delete(c.name);
             updateStatus();
           });
-          const nameLine = el('div', { class: 'rpt-check-name' }, [
+          const nameLine = el('div', { class: 'rpt-check-name', dir: 'auto' }, [
             c.name,
             ...sourceTags(c).map((t) => el('span', { class: 'rpt-tag', text: t })),
           ]);
@@ -4769,7 +5462,7 @@
             cb,
             el('div', { class: 'rpt-check-main' }, [
               nameLine,
-              c.preview ? el('div', { class: 'rpt-check-preview', title: c.preview, text: c.preview }) : null,
+              c.preview ? el('div', { class: 'rpt-check-preview', dir: 'auto', title: c.preview, text: c.preview }) : null,
             ]),
           ]);
           frag.appendChild(item);
@@ -4783,7 +5476,12 @@
       };
 
       let filterTimer = null;
-      filterInput.addEventListener('input', () => {
+      filterInput.addEventListener('input', (e) => {
+        if (e.isComposing) return;
+        clearLater(filterTimer);
+        filterTimer = later(renderCandidates, 120);
+      });
+      filterInput.addEventListener('compositionend', () => {
         clearLater(filterTimer);
         filterTimer = later(renderCandidates, 120);
       });
@@ -4791,7 +5489,7 @@
       toolbar.addEventListener('click', (e) => {
         const btn = e.target.closest('.rpt-btn');
         if (!btn) return;
-        const kw = String(filterInput.value || '').trim().toLowerCase();
+        const kw = searchKey(String(filterInput.value || '').trim());
         const visible = candidates.filter((c) => matchesFilter(c, kw));
         if (btn.textContent === '全选') visible.forEach((c) => checked.add(c.name));
         else if (btn.textContent === '全不选') visible.forEach((c) => checked.delete(c.name));
@@ -4817,7 +5515,8 @@
         const stale = () => mySeq !== loadSeq || paneSeq !== dialogSeq || disposed;
         setLoading(true);
         hint.textContent = '正在获取 NPC 列表…';
-        const notes = [];
+        const notes = [];   // 只记失败/缺失；「没找到」类信息走 infos，不误报部分失败
+        const infos = [];
         const rawCandidates = [];
         const dictionary = [];
         let wbCount = 0;
@@ -4827,14 +5526,14 @@
         const excludeNames = [];
         try {
           const fn = G('getCurrentCharacterName');
-          if (fn) { const n = await callWithTimeout(fn, [], 30000, 'getCurrentCharacterName'); if (n) excludeNames.push(n); }
-        } catch (e) { log('读取当前角色名失败，NPC 扫描未排除主角色'); notes.push('主角色名读取失败，未排除'); }
+          if (fn) { const n = safeNameValue(await callWithTimeout(fn, [], 30000, 'getCurrentCharacterName')); if (n) excludeNames.push(n); }
+        } catch (e) { logWarn('读取当前角色名失败，NPC 扫描未排除主角色', e); notes.push('主角色名读取失败，未排除'); }
         try {
           const fn = G('getCurrentPersonaName');
-          if (fn) { const n = await callWithTimeout(fn, [], 30000, 'getCurrentPersonaName'); if (n) excludeNames.push(n); }
-        } catch (e) { log('读取当前人设名失败，NPC 扫描未排除人设'); notes.push('人设名读取失败，未排除'); }
+          if (fn) { const n = safeNameValue(await callWithTimeout(fn, [], 30000, 'getCurrentPersonaName')); if (n) excludeNames.push(n); }
+        } catch (e) { logWarn('读取当前人设名失败，NPC 扫描未排除人设', e); notes.push('人设名读取失败，未排除'); }
         // 群聊时当前角色名为空，群成员本就是可发言角色，单独排除
-        const groupMembers = getGroupMemberNames();
+        const groupMembers = getGroupMemberNames(notes);
         for (const n of groupMembers) excludeNames.push(n);
         lastExcludeNames = excludeNames.slice();
 
@@ -4842,7 +5541,8 @@
         if (tgWorldbook.input.checked) {
           const fnGet = G('getWorldbook');
           if (!fnGet) {
-            notes.push('世界书接口不可用');
+            logWarn('getWorldbook 接口缺失，世界书未扫描');
+            notes.push('世界书接口不可用（getWorldbook 缺失）');
           } else {
             const uniq = await collectWorldbookNames({
               includeChat: true,
@@ -4851,35 +5551,41 @@
               stale,
             }, notes);
             if (stale()) return;
-            if (!uniq.length) notes.push('没找到绑定的世界书');
+            if (!uniq.length && !notes.length) infos.push('未找到绑定的世界书');
             for (const wbName of uniq) {
               if (stale()) return;
               try {
-                const entries = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
+                const entriesRaw = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
+                const entries = normalizeWorldbookEntries(entriesRaw);
+                if (!entries) { notes.push(`世界书「${wbName}」返回形态异常，已跳过`); continue; }
                 wbCount++;
-                const cands = worldbookNpcCandidates(Array.isArray(entries) ? entries : [], wbName)
+                const cands = worldbookNpcCandidates(entries, wbName)
                   .filter((c) => c.score >= -2);
                 for (const c of cands) {
                   rawCandidates.push({ ...c, sources: ['worldbook'] });
                   dictionary.push({ name: c.name, aliases: c.aliases });
                 }
               } catch (e) {
-                logError(`读取世界书「${wbName}」失败`, e);
+                logWarn(`读取世界书「${wbName}」失败`, e);
                 notes.push(`世界书「${wbName}」读取失败`);
               }
             }
           }
         }
 
-        /* 来源二：开场白说话人（聊天第 0 楼当前页优先，备选页只计出现不累计） */
+        /* 来源二：开场白说话人（聊天第 0 楼当前页 + 角色卡备选页，备选页只计出现不累计） */
         if (tgGreeting.input.checked) {
           try {
             const texts = [];
             try {
               const fnMsgs = G('getChatMessages');
-              if (fnMsgs) {
-                const floor0 = await callWithTimeout(fnMsgs, [0, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages');
-                const first = Array.isArray(floor0) ? floor0[0] : null;
+              if (!fnMsgs) {
+                logWarn('getChatMessages 接口缺失，开场白改用角色卡 first_messages');
+                notes.push('聊天第 0 楼接口不可用（getChatMessages 缺失）');
+              } else {
+                const floor0 = normalizeChatMessages(await callWithTimeout(fnMsgs, [0, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages'));
+                if (!floor0) notes.push('聊天第 0 楼返回形态异常');
+                const first = floor0 ? floor0[0] : null;
                 if (first && first.message) texts.push(String(first.message));
               }
             } catch (e) { logWarn('读取聊天第 0 楼失败，开场白改用角色卡 first_messages', e); notes.push('聊天第 0 楼读取失败'); }
@@ -4888,12 +5594,14 @@
               const ch = await callWithTimeout(fnChar, ['current'], 30000, 'getCharacter');
               const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
               for (const g of greetings) if (g) texts.push(String(g));
-            } else if (!texts.length) {
-              notes.push('开场白接口不可用');
+            } else {
+              logWarn('getCharacter 接口缺失，开场白备选页未扫描');
+              notes.push('开场白备选页接口不可用（getCharacter 缺失）');
             }
             const seenGreeting = new Map();
+            const preparedDict = prepareDictionary(dictionary.map((d) => d.name));
             for (const text of texts) {
-              for (const sp of extractSpeakerNames(text, { dictionary })) {
+              for (const sp of extractSpeakerNames(text, { dictionary, preparedDictionary: preparedDict })) {
                 const key = npcCompareKey(sp.name);
                 if (!seenGreeting.has(key)) seenGreeting.set(key, sp);
               }
@@ -4906,7 +5614,7 @@
                 preview: sp.snippet, snippets: [sp.snippet], sources: ['greeting'],
               });
             }
-            if (!texts.length) notes.push('开场白里没找到说话人标签');
+            if (!texts.length && !notes.length) infos.push('开场白里没有可扫描的文本');
           } catch (e) {
             logWarn('读取开场白失败（可能没打开角色卡）', e);
             notes.push('开场白读取失败');
@@ -4919,31 +5627,44 @@
             const fnLast = G('getLastMessageId');
             const fnMsgs = G('getChatMessages');
             if (!fnLast || !fnMsgs) {
-              notes.push('聊天记录接口不可用');
+              const missing = [!fnLast && 'getLastMessageId', !fnMsgs && 'getChatMessages']
+                .filter(Boolean).join('、');
+              logWarn(`聊天记录接口缺失（${missing}），聊天记录未扫描`);
+              notes.push(`聊天记录接口不可用（${missing} 缺失）`);
             } else {
-              const last = await callWithTimeout(fnLast, [], 30000, 'getLastMessageId');
+              const last = normalizeMessageId(await callWithTimeout(fnLast, [], 30000, 'getLastMessageId'));
               if (Number.isFinite(last) && last >= 0) {
-                // 显式写明选项：含隐藏楼层（被总结隐藏的早期楼层里也有 NPC），只要当前选中的消息页
-                const msgs = await callWithTimeout(fnMsgs, [`0-${last}`, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages');
-                const list = Array.isArray(msgs) ? msgs : [];
-                chatCount = list.length;
-                // 分块扫描并让出主线程，长聊天不会把界面冻住；分块结果靠合并去重汇总
-                const CHUNK = 400;
-                for (let i = 0; i < list.length; i += CHUNK) {
-                  if (stale()) return;
-                  if (list.length > CHUNK) hint.textContent = `正在扫描聊天记录 ${Math.min(i + CHUNK, list.length)}/${list.length}…`;
-                  // 不在这里传 excludeNames：主角色/人设的跳过计数统一在合并阶段按人头算，免得少报
-                  for (const c of scanChatForNpcs(list.slice(i, i + CHUNK), { dictionary })) {
-                    rawCandidates.push({ ...c, sources: ['chat'] });
+                const msgsRaw = await callWithTimeout(fnMsgs, [`0-${last}`, { hide_state: 'all', include_swipes: false }], 30000, 'getChatMessages');
+                const list = normalizeChatMessages(msgsRaw);
+                if (!list) { notes.push('聊天记录返回形态异常，未扫描'); }
+                else {
+                  chatCount = list.length;
+                  // 按累计字节分块（约 256KB/块）并让出主线程；词典在 scan 内建自动机，
+                  // 分块间靠合并去重汇总，rawCandidates 总量封顶明示
+                  let i = 0;
+                  while (i < list.length) {
+                    if (stale()) return;
+                    let bytes = 0;
+                    let j = i;
+                    while (j < list.length && (j === i || bytes < 262144)) {
+                      bytes += String(list[j] && list[j].message || '').length;
+                      j++;
+                    }
+                    if (list.length > 400) hint.textContent = `正在扫描聊天记录 ${j}/${list.length}…`;
+                    for (const c of scanChatForNpcs(list.slice(i, j), { dictionary, preparedDictionary: prepareDictionary(dictionary.map((d) => d.name)) })) {
+                      if (rawCandidates.length < 5000) rawCandidates.push({ ...c, sources: ['chat'] });
+                    }
+                    i = j;
+                    if (i < list.length) await new Promise((r) => setTimeout(r, 0));
                   }
-                  if (i + CHUNK < list.length) await new Promise((r) => setTimeout(r, 0));
+                  if (rawCandidates.length >= 5000) infos.push('候选过多，已截断到 5000 个原始候选');
                 }
               } else {
-                notes.push('当前聊天还没有楼层');
+                infos.push('当前聊天还没有楼层');
               }
             }
           } catch (e) {
-            logError('扫描聊天记录失败', e);
+            logWarn('扫描聊天记录失败', e);
             notes.push('聊天记录扫描失败');
           }
         }
@@ -4962,9 +5683,12 @@
         // 世界书里已停用的条目不自动勾选（仍可手动勾）
         for (const c of candidates) if (c.score >= 4 && c.enabled !== false) checked.add(c.name);
 
-        hint.textContent = `已成功扫描 ${wbCount} 本世界书、${chatCount} 条聊天记录，找到 ${candidates.length} 个 NPC 候选`
+        hint.textContent = (notes.length
+          ? `扫描完成（部分来源失败）：已扫描 ${wbCount} 本世界书、${chatCount} 条聊天记录，找到 ${candidates.length} 个 NPC 候选`
+          : `已成功扫描 ${wbCount} 本世界书、${chatCount} 条聊天记录，找到 ${candidates.length} 个 NPC 候选`)
           + (merged.excludedCount ? `（另有 ${merged.excludedCount} 个已在池里或为主角色/人设，已跳过）` : '')
           + (merged.truncatedCount ? `（候选过多，已截断 ${merged.truncatedCount} 个）` : '')
+          + (infos.length ? `；${infos.join('；')}` : '')
           + (notes.length ? `；${notes.join('；')}` : '');
         log(`NPC 列表扫描完成：候选 ${candidates.length} 个，跳过 ${merged.excludedCount} 个`);
         setLoading(false);
@@ -4973,7 +5697,7 @@
 
       const runLoad = () => {
         load().catch((e) => {
-          logError('NPC 列表扫描失败', e);
+          logWarn('NPC 列表扫描失败', e);
           if (paneSeq !== dialogSeq || disposed) return;
           setLoading(false);
           hint.textContent = 'NPC 列表扫描失败，详情见日志，可点「重新扫描」再试。';
@@ -5003,9 +5727,12 @@
         const stale = () => mySeq !== aiExtractState.seq || paneSeq !== dialogSeq || disposed;
         setLoading(true);
         hint.textContent = '正在用当前模型提取 NPC（静默生成，不占发送按钮；总时限 120 秒，含读取文本与降级重试）…';
-        // 总预算封顶：数据读取 + 生成 + 降级重试共用 120 秒，不叠加第二个完整超时
-        const deadline = Date.now() + 120000;
-        const remaining = () => Math.max(0, deadline - Date.now());
+        const aiNotes = [];   // 部分来源缺失，完成后如实附在 hint 上
+        let fallbackUsed = false;
+        // 总预算封顶：数据读取 + 生成 + 降级重试共用 120 秒，不叠加第二个完整超时。
+        // 单调时钟计时，墙钟回拨不延长/缩短总时限
+        const deadline = monoNow() + 120000;
+        const remaining = () => Math.max(0, deadline - monoNow());
         const readWithBudget = (fn, args, label) => {
           if (remaining() <= 0) {
             const err = new Error('AI 提取超时（总时限 120 秒，含读取阶段）');
@@ -5015,50 +5742,77 @@
           return callWithTimeout(fn, args, remaining(), label);
         };
         try {
-          const parts = [];
-          // 开场白优先聊天第 0 楼当前页，取不到再用 first_messages[0]
+          // 开场白优先聊天第 0 楼当前页，取不到再用 first_messages[0]。
+          // hide_state 与近期聊天统一为 unhidden：隐藏楼层不发给模型
           let greetingText = '';
+          let floor0HiddenOrMissing = false;
           try {
             const fnMsgs = G('getChatMessages');
-            if (fnMsgs) {
-              const floor0 = await readWithBudget(fnMsgs, [0, { hide_state: 'all', include_swipes: false }], 'getChatMessages');
-              const first = Array.isArray(floor0) ? floor0[0] : null;
+            if (!fnMsgs) {
+              logWarn('AI 提取：getChatMessages 接口缺失，开场白改用角色卡');
+              aiNotes.push('聊天第 0 楼接口不可用');
+            } else {
+              const floor0 = normalizeChatMessages(await readWithBudget(fnMsgs, [0, { hide_state: 'unhidden', include_swipes: false }], 'getChatMessages'));
+              const first = floor0 ? floor0[0] : null;
               if (first && first.message) greetingText = String(first.message);
+              else floor0HiddenOrMissing = true;   // 第 0 楼隐藏/不存在：不回退 first_messages 发送
             }
-          } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取聊天第 0 楼失败', e); }
-          if (!greetingText) {
+          } catch (e) {
+            if (e && e.isTimeout) throw e;
+            logWarn('AI 提取读取聊天第 0 楼失败', e);
+            aiNotes.push('聊天第 0 楼读取失败');
+          }
+          if (!greetingText && !floor0HiddenOrMissing) {
             try {
               const fnChar = G('getCharacter');
-              if (fnChar) {
+              if (!fnChar) {
+                logWarn('AI 提取：getCharacter 接口缺失，开场白跳过');
+                aiNotes.push('开场白接口不可用');
+              } else {
                 const ch = await readWithBudget(fnChar, ['current'], 'getCharacter');
                 const greetings = ch && Array.isArray(ch.first_messages) ? ch.first_messages : [];
                 if (greetings.length) greetingText = String(greetings[0] || '');
               }
-            } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取开场白失败，跳过这部分', e); }
+            } catch (e) {
+              if (e && e.isTimeout) throw e;
+              logWarn('AI 提取读取开场白失败，跳过这部分', e);
+              aiNotes.push('开场白读取失败');
+            }
           }
-          if (greetingText) parts.push(`【开场白】\n${sliceSafe(greetingText, 2000)}`);
           if (stale()) return;
+          let recentLines = [];
           try {
             const fnLast = G('getLastMessageId');
             const fnMsgs = G('getChatMessages');
-            if (fnLast && fnMsgs) {
-              const last = await readWithBudget(fnLast, [], 'getLastMessageId');
+            if (!fnLast || !fnMsgs) {
+              const missing = [!fnLast && 'getLastMessageId', !fnMsgs && 'getChatMessages']
+                .filter(Boolean).join('、');
+              logWarn(`AI 提取：聊天记录接口缺失（${missing}），跳过这部分`);
+              aiNotes.push(`聊天记录接口不可用（${missing} 缺失）`);
+            } else {
+              const last = normalizeMessageId(await readWithBudget(fnLast, [], 'getLastMessageId'));
               if (Number.isFinite(last) && last >= 0) {
                 const from = Math.max(0, last - 29);
-                const msgs = await readWithBudget(fnMsgs,
-                  [`${from}-${last}`, { hide_state: 'unhidden', include_swipes: false }], 'getChatMessages');
-                const lines = (Array.isArray(msgs) ? msgs : [])
+                const msgs = normalizeChatMessages(await readWithBudget(fnMsgs,
+                  [`${from}-${last}`, { hide_state: 'unhidden', include_swipes: false }], 'getChatMessages'));
+                if (!msgs) aiNotes.push('近期聊天返回形态异常');
+                recentLines = (msgs || [])
                   .map((m) => `${m && m.name ? m.name : ''}：${sliceSafe(m && m.message ? m.message : '', 300)}`);
-                if (lines.length) parts.push(`【近期聊天】\n${lines.join('\n')}`);
               }
             }
-          } catch (e) { if (e && e.isTimeout) throw e; logWarn('AI 提取读取聊天记录失败，跳过这部分', e); }
+          } catch (e) {
+            if (e && e.isTimeout) throw e;
+            logWarn('AI 提取读取聊天记录失败，跳过这部分', e);
+            aiNotes.push('聊天记录读取失败');
+          }
           if (stale()) return;
 
-          const excerpt = sliceSafe(parts.join('\n\n'), 6000);
+          // 近期聊天从最新楼往回装填 6000 字预算，最新楼层不被整段截断切掉
+          const excerpt = buildAiExcerpt(greetingText, recentLines, 6000);
           if (!excerpt.trim()) {
             toast('没有可提取的文本（开场白与聊天记录都读不到）', 'warning');
-            hint.textContent = 'AI 提取没有可用文本。';
+            hint.textContent = 'AI 提取没有可用文本。'
+              + (aiNotes.length ? `（部分来源缺失：${aiNotes.join('；')}）` : '');
             return;
           }
           const excludeText = lastExcludeNames.filter(Boolean).join('、');
@@ -5117,7 +5871,8 @@
               }));
             } catch (e) {
               if (stale() || !fnGen || (e && e.isTimeout) || remaining() <= 0) throw e;
-              logWarn('generateRaw 失败，降级 generate 重试（共用总时限）', e);
+              fallbackUsed = true;
+              logWarn('generateRaw 失败，降级 generate 重试（共用总时限，可能产生第二份费用）', e);
               const fallbackId = `${generationId}-fallback`;
               aiExtractState.generationId = fallbackId;
               result = await withTimeout(callGenerate(fallbackId));
@@ -5129,10 +5884,12 @@
           const text = typeof result === 'string' ? result
             : (result && typeof result.content === 'string' ? result.content : '');
           const names = parseAiNpcNames(text);
+          const aiSuffix = (aiNotes.length ? `（部分来源缺失：${aiNotes.join('；')}）` : '')
+            + (fallbackUsed ? '（generateRaw 失败后已降级 generate 重试）' : '');
           if (!names.length) {
             toast('AI 没有提取到可用的人名', 'warning');
-            hint.textContent = 'AI 提取完成，但没有可用人名（返回内容无法解析或为空）。';
-            logWarn(`AI 提取返回无法解析：${sliceSafe(String(text), 200)}`);
+            hint.textContent = `AI 提取完成，但没有可用人名（返回内容无法解析或为空）。${aiSuffix}`;
+            logWarn(`AI 提取返回无法解析（返回长度 ${String(text).length} 字，原文不记日志）`);
             return;
           }
           const aiRaw = names.map((name) => ({
@@ -5152,7 +5909,8 @@
           candidates = merged.candidates;
           const added = candidates.filter((c) => !before.has(c.name)).length;
           hint.textContent = `AI 提取到 ${names.length} 个名字，新并入候选 ${added} 个（带 AI 标签，默认不勾选，请自行确认）。`
-            + (merged.truncatedCount ? `（候选过多，已截断 ${merged.truncatedCount} 个）` : '');
+            + (merged.truncatedCount ? `（候选过多，已截断 ${merged.truncatedCount} 个）` : '')
+            + aiSuffix;
           log(`AI 辅助 NPC 提取完成：返回 ${names.length} 个名字，新并入 ${added} 个`);
           renderCandidates();
         } catch (e) {
@@ -5176,7 +5934,7 @@
           aiBtn,
           el('span', {
             class: 'rpt-hint',
-            text: '会把开场白与近期聊天摘录发给当前酒馆模型提取人名，可能产生 API 费用；结果默认不勾选。',
+            text: '会把开场白与近期聊天摘录（只取未隐藏楼层）发给当前酒馆模型提取人名，可能产生 API 费用；generateRaw 缺失时直接用 generate（带当前预设），generateRaw 失败时会自动降级 generate 重试，可能产生第二份费用。结果默认不勾选。',
           }),
         ]);
         aiRow.style.flexWrap = 'wrap';
@@ -5185,12 +5943,17 @@
 
       importBtn = el('button', {
           class: 'rpt-btn rpt-primary', text: '导入所选NPC', type: 'button',
-          onclick: async (e) => {
+          onclick: (e) => { void runModalBusy(modalToken, async () => {
             if (!checked.size) { toast('还没有选中任何 NPC', 'warning'); return; }
             if (!storeStillValid(state.pool, store)) return;
             e.target.disabled = true;
 
             const picked = candidates.filter((c) => checked.has(c.name));
+            if (store.entries.length + picked.length > LIMITS.poolEntries) {
+              toast(`条目池将超过上限 ${LIMITS.poolEntries} 条，请先精简`, 'warning');
+              e.target.disabled = false;
+              return;
+            }
             const res = await mutateStore(state.pool, (live) => {
               const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const c of picked) {
@@ -5221,7 +5984,7 @@
             }
             e.target.disabled = false;
             if (res.ok) closeModal(modalToken);
-          },
+          }); },
         });
       const actions = el('div', { class: 'rpt-actions' }, [
         el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
@@ -5230,7 +5993,7 @@
 
       pane.appendChild(el('div', { class: 'rpt-field' }, [filterInput]));
       const filterRow = el('div', { class: 'rpt-row' }, [
-        el('div', { class: 'rpt-hint', text: '世界书自带的与游玩中登场的 NPC 都会列出，勾选后生成条目，注入内容自动填成「名字：“|”」。' }),
+        el('div', { class: 'rpt-hint', text: '世界书自带的与游玩中登场的 NPC 都会列出（识别行首及句号/闭引号/分号后的台词标签，开场白含备选页），勾选后生成条目，注入内容自动填成「名字：“|”」。' }),
         toolbar,
       ]);
       filterRow.style.flexWrap = 'wrap';
@@ -5254,27 +6017,52 @@
       pane.appendChild(el('div', { class: 'rpt-field' }, [
         el('label', { class: 'rpt-label', for: 'rpt-paste-names', text: '名字列表' }),
         area,
-        el('div', { class: 'rpt-hint', text: '每行生成一个条目，注入内容自动填成「名字：“|”」，生成后可以逐个改。' }),
+        el('div', { class: 'rpt-hint', text: '每行生成一个条目（也支持 tab/逗号/分号分隔，行首编号会自动剥掉，重名自动去重），注入内容自动填成「名字：“|”」，生成后可以逐个改。' }),
       ]));
 
       const stats = el('div', { class: 'rpt-hint' });
+      let refreshTimer = null;
       const refresh = () => {
-        const n = area.value.split('\n').map((s) => s.trim()).filter(Boolean).length;
+        // 先查长度再解析：超大粘贴不逐字编码/拆分
+        if (area.value.length > 2000000) {
+          stats.textContent = '粘贴内容太长，请分批粘贴';
+          return;
+        }
+        const parsed = parsePasteNames(area.value);
+        const n = parsed.names.length;
         stats.textContent = n > LIMITS.pasteNames
           ? `名字太多：${n} 个，单次最多 ${LIMITS.pasteNames} 个，请分批粘贴`
-          : (n ? `将生成 ${n} 个条目` : '');
+          : (n ? `将生成 ${n} 个条目${parsed.duplicates ? `（重名去重 ${parsed.duplicates} 个）` : ''}` : '');
       };
-      area.addEventListener('input', refresh);
+      area.addEventListener('input', () => {
+        clearLater(refreshTimer);
+        refreshTimer = later(refresh, 150);   // 防抖：只在停顿后数名字
+      });
       pane.appendChild(stats);
 
       const doImport = async () => {
-        const names = area.value.split('\n').map((s) => stripInvisible(s).trim()).filter(Boolean);
-        if (!names.length) { toast('请先粘贴名字', 'warning'); return false; }
-        if (names.length > LIMITS.pasteNames) {
-          toast(`名字太多：${names.length} 个，单次最多 ${LIMITS.pasteNames} 个，请分批粘贴`, 'warning');
+        if (area.value.length > 2000000) { toast('粘贴内容太长，请分批粘贴', 'warning'); return false; }
+        const parsedPaste = parsePasteNames(area.value);
+        const allNames = parsedPaste.names;
+        if (!allNames.length) { toast('请先粘贴名字', 'warning'); return false; }
+        if (allNames.length > LIMITS.pasteNames) {
+          logWarn(`批量粘贴被拒绝：${allNames.length} 个名字超过单次上限`);
+          toast(`名字太多：${allNames.length} 个，单次最多 ${LIMITS.pasteNames} 个，请分批粘贴`, 'warning');
+          return false;
+        }
+        // 超长名字逐条拒绝并报数，其余继续导入（与 JSON 导入同一口径）
+        const names = allNames.filter((name) => !entryOversized({ title: name, content: defaultContent(name) }));
+        const dropped = allNames.length - names.length;
+        if (dropped) logWarn(`批量粘贴拒绝 ${dropped} 个超长名字（标题上限 ${LIMITS.entryTitle} 字）`);
+        if (!names.length) {
+          toast(`名字都太长：标题最多 ${LIMITS.entryTitle} 字，已拒绝 ${dropped} 个`, 'warning');
           return false;
         }
         if (!storeStillValid(state.pool, store)) return false;
+        if (store.entries.length + names.length > LIMITS.poolEntries) {
+          toast(`条目池将超过上限 ${LIMITS.poolEntries} 条，请先精简或分批`, 'warning');
+          return false;
+        }
 
         let added = 0;
         const res = await mutateStore(state.pool, (live) => {
@@ -5294,8 +6082,10 @@
 
         if (res.ok) {
           renderAll();
-          setStatus(`已导入 ${added} 个条目`);
-          toast(`已导入 ${added} 个条目`, 'success');
+          const dropText = (dropped ? `，拒绝超长 ${dropped} 个` : '')
+            + (parsedPaste.duplicates ? `，重名去重 ${parsedPaste.duplicates} 个` : '');
+          setStatus(`已导入 ${added} 个条目${dropText}`);
+          toast(`已导入 ${added} 个条目${dropText}`, 'success');
         }
         return res.ok;
       };
@@ -5304,11 +6094,13 @@
         el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
         el('button', {
           class: 'rpt-btn rpt-primary', text: '导入', type: 'button',
-          onclick: async (e) => {
-            e.target.disabled = true;
-            const ok = await doImport();
-            e.target.disabled = false;
-            if (ok) closeModal(modalToken);
+          onclick: (e) => {
+            void runModalBusy(modalToken, async () => {
+              e.target.disabled = true;
+              const ok = await doImport();
+              e.target.disabled = false;
+              if (ok) closeModal(modalToken);
+            });
           },
         }),
       ]);
@@ -5342,9 +6134,8 @@
 
       const renderCandidates = () => {
         listBox.textContent = '';
-        const kw = filterInput.value;
+        const k = searchKey(String(filterInput.value || '').trim());
         const shown = candidates.filter((c) => {
-          const k = searchKey(String(kw || '').trim());
           if (!k) return true;
           return searchKey(c.name).includes(k) || searchKey(c.preview).includes(k);
         });
@@ -5365,8 +6156,8 @@
           const item = el('label', { class: 'rpt-check-item' }, [
             cb,
             el('div', { class: 'rpt-check-main' }, [
-              el('div', { class: 'rpt-check-name', text: c.name }),
-              c.preview ? el('div', { class: 'rpt-check-preview', title: c.preview, text: c.preview }) : null,
+              el('div', { class: 'rpt-check-name', dir: 'auto', text: c.name }),
+              c.preview ? el('div', { class: 'rpt-check-preview', dir: 'auto', title: c.preview, text: c.preview }) : null,
             ]),
           ]);
           frag.appendChild(item);
@@ -5380,7 +6171,12 @@
       };
 
       let filterTimer = null;
-      filterInput.addEventListener('input', () => {
+      filterInput.addEventListener('input', (e) => {
+        if (e.isComposing) return;
+        clearLater(filterTimer);
+        filterTimer = later(renderCandidates, 120);
+      });
+      filterInput.addEventListener('compositionend', () => {
         clearLater(filterTimer);
         filterTimer = later(renderCandidates, 120);
       });
@@ -5388,8 +6184,8 @@
       toolbar.addEventListener('click', (e) => {
         const btn = e.target.closest('.rpt-btn');
         if (!btn) return;
-        const kw = String(filterInput.value || '').trim().toLowerCase();
-        const visible = candidates.filter((c) => !kw || c.name.toLowerCase().includes(kw) || c.preview.toLowerCase().includes(kw));
+        const kw = searchKey(String(filterInput.value || '').trim());
+        const visible = candidates.filter((c) => !kw || searchKey(c.name).includes(kw) || searchKey(c.preview).includes(kw));
         if (btn.textContent === '全选') visible.forEach((c) => checked.add(checkKey(c)));
         else if (btn.textContent === '全不选') visible.forEach((c) => checked.delete(checkKey(c)));
         else visible.forEach((c) => {
@@ -5404,7 +6200,8 @@
         const stale = () => mySeq !== wbLoadSeq || paneSeq !== dialogSeq || disposed;
         const fnGet = G('getWorldbook');
         if (!fnGet) {
-          hint.textContent = '酒馆助手接口不可用，无法读取世界书。';
+          logWarn('getWorldbook 接口缺失，无法读取世界书');
+          hint.textContent = '世界书接口不可用（getWorldbook 缺失），无法读取世界书。';
           return;
         }
 
@@ -5415,13 +6212,15 @@
         }, notes);
         if (stale()) return;
         if (!uniq.length) {
-          hint.textContent = '没有找到世界书。可以切到「批量粘贴」手动输入名字。'
+          hint.textContent = (notes.length
+            ? '扫描完成（部分来源失败）：没有读到世界书。可以切到「批量粘贴」手动输入名字。'
+            : '没有找到绑定的世界书。可以切到「批量粘贴」手动输入名字。')
             + (notes.length ? `（${notes.join('；')}）` : '');
           return;
         }
 
         // "已导入过"以池里真实存在的条目为准，而不是只看 importedWorldbookEntries 那份记录：
-        // 那份记录在删除/改名条目时不会跟着清理，只信它会导致删掉的条目永远无法再导入。
+        // 池里已有对应条目时不再列出，删掉该条目后会重新出现。
         const imported = Object.create(null);
         for (const e of store.entries) {
           const src = e.source;
@@ -5436,13 +6235,18 @@
         for (const wbName of uniq) {
           if (stale()) return;
           try {
-            const entries = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
+            const entriesRaw = await callWithTimeout(fnGet, [wbName], 30000, 'getWorldbook');
+            const list = normalizeWorldbookEntries(entriesRaw);
+            if (!list) { notes.push(`世界书「${wbName}」返回形态异常，已跳过`); continue; }
             okBooks++;
-            const list = Array.isArray(entries) ? entries : [];
             const cands = worldbookCandidates(list, imported[wbName] || [], '');
-            for (const c of cands) collected.push({ ...c, worldbook: wbName });
+            for (const c of cands) {
+              collected.push({ ...c, worldbook: wbName });
+              if (collected.length >= 2000) break;   // 收集达上限即停
+            }
+            if (collected.length >= 2000) { notes.push('候选过多，已截断收集'); break; }
           } catch (e) {
-            logError(`读取世界书「${wbName}」失败`, e);
+            logWarn(`读取世界书「${wbName}」失败`, e);
             notes.push(`世界书「${wbName}」读取失败`);
           }
         }
@@ -5450,7 +6254,9 @@
         if (stale()) return;
         const truncated = Math.max(0, collected.length - 500);
         candidates = collected.slice(0, 500);
-        hint.textContent = `已成功扫描 ${okBooks}/${uniq.length} 本世界书：${uniq.join('、')}`
+        hint.textContent = (notes.length
+          ? `扫描完成（部分来源失败）：已扫描 ${okBooks}/${uniq.length} 本世界书：${uniq.join('、')}`
+          : `已成功扫描 ${okBooks}/${uniq.length} 本世界书：${uniq.join('、')}`)
           + (truncated ? `；候选太多，只列前 500 个（截断 ${truncated} 个）` : '')
           + (notes.length ? `；${notes.join('；')}` : '');
         renderCandidates();
@@ -5460,19 +6266,34 @@
         candidates = [];
         checked.clear();
         listBox.textContent = '';
-        load().catch((e) => { logError('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
+        load().catch((e) => { logWarn('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
       });
 
       const actions = el('div', { class: 'rpt-actions' }, [
         el('button', { class: 'rpt-btn', text: '取消', type: 'button', onclick: () => requestCloseModal(modalToken) }),
         el('button', {
           class: 'rpt-btn rpt-primary', text: '导入所选', type: 'button',
-          onclick: async (e) => {
+          onclick: (e) => { void runModalBusy(modalToken, async () => {
             if (!checked.size) { toast('还没有选中任何条目', 'warning'); return; }
             if (!storeStillValid(state.pool, store)) return;
             e.target.disabled = true;
 
-            const picked = candidates.filter((c) => checked.has(checkKey(c)));
+            const allPicked = candidates.filter((c) => checked.has(checkKey(c)));
+            const picked = allPicked.filter((c) => !entryOversized(
+              { title: c.name, content: defaultContent(c.name) },
+            ));
+            const dropped = allPicked.length - picked.length;
+            if (dropped) logWarn(`世界书导入拒绝 ${dropped} 条超长条目（标题上限 ${LIMITS.entryTitle} 字）`);
+            if (!picked.length) {
+              e.target.disabled = false;
+              toast(`所选条目都太长：标题最多 ${LIMITS.entryTitle} 字，已拒绝 ${dropped} 条`, 'warning');
+              return;
+            }
+            if (store.entries.length + picked.length > LIMITS.poolEntries) {
+              e.target.disabled = false;
+              toast(`条目池将超过上限 ${LIMITS.poolEntries} 条，请先精简`, 'warning');
+              return;
+            }
             const res = await mutateStore(state.pool, (live) => {
               const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const c of picked) {
@@ -5492,12 +6313,13 @@
 
             if (res.ok) {
               renderAll();
-              setStatus(`已从世界书导入 ${picked.length} 个条目`);
-              toast(`已导入 ${picked.length} 个条目`, 'success');
+              const dropText = dropped ? `，拒绝超长 ${dropped} 条` : '';
+              setStatus(`已从世界书导入 ${picked.length} 个条目${dropText}`);
+              toast(`已导入 ${picked.length} 个条目${dropText}`, 'success');
             }
             e.target.disabled = false;
             if (res.ok) closeModal(modalToken);
-          },
+          }); },
         }),
       ]);
 
@@ -5509,7 +6331,7 @@
       pane.appendChild(listBox);
       pane.appendChild(status);
       pane.appendChild(actions);
-      load().catch((e) => { logError('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
+      load().catch((e) => { logWarn('世界书列表读取失败', e); hint.textContent = '世界书读取失败，详情见日志。'; });
     };
 
     showModal({
@@ -5518,8 +6340,14 @@
       buttons: [],
       wide: true,
       stack: true,
-      confirmClose: () => (pasteArea && pasteArea.value.trim()
-        ? '批量粘贴里还有未导入的名字，关闭会丢弃。' : ''),
+      confirmClose: () => {
+        if (pasteArea && pasteArea.value.trim()) return '批量粘贴里还有未导入的名字，关闭会丢弃。';
+        try {
+          const checkedBoxes = body.querySelectorAll('.rpt-check-list input[type="checkbox"]:checked');
+          if (checkedBoxes && checkedBoxes.length) return '已勾选的条目还没有导入，关闭会丢弃勾选。';
+        } catch (e) { /* 假 DOM 不支持该选择器时跳过 */ }
+        return '';
+      },
       onClose: () => {
         dialogSeq++;
         cancelAiExtract('弹窗关闭');
@@ -5615,6 +6443,7 @@
       contentEl: body,
       wide: true,
       stack: true,
+      confirmClose: () => (checked.size ? '已勾选的预设还没有加入，关闭会丢弃勾选。' : ''),
       buttons: [
         { text: '取消' },
         {
@@ -5624,6 +6453,10 @@
             if (!checked.size) { toast('还没有勾选任何项', 'warning'); return false; }
             if (!storeStillValid('global', target)) return false;
             const picked = LIBRARY.filter((i) => checked.has(i.title));
+            if (target.entries.length + picked.length > LIMITS.poolEntries) {
+              toast(`通用池将超过上限 ${LIMITS.poolEntries} 条，请先精简`, 'warning');
+              return false;
+            }
             const res = await mutateStore('global', (live) => {
               const allocateTitle = createTitleAllocator(live.entries.map((x) => x.title));
               for (const item of picked) {
@@ -5667,8 +6500,21 @@
   let backupGeneration = 0;
   let restoreInFlight = false;
   let prerestoreProtected = false;   // 上次恢复未成功完成：prerestore 原文件不得被重试覆盖
+  let countBackupTimer = null;      // 注入计数备份节流（60 秒合并）
+  let lastBackupWarning = '';       // 删旧备份失败等留痕，设置页备份状态行显示
+  let backupMissingWarned = false;  // 缺文件接口只警告一次，免得每次变更刷日志
+  const prerestoreRetryFiles = [];  // 本会话另存的时间戳 prerestore 文件名
+  let settingsFormRefresh = null;   // 设置弹窗打开时登记，恢复成功后刷新表单
 
-  const backupAvailable = () => !!(G('uploadTavernFile') && G('getTavernFile'));
+  /** 备份三入口统一特性检测：缺哪个接口明示哪个 */
+  function missingBackupApis() {
+    const missing = [];
+    if (!G('uploadTavernFile')) missing.push('uploadTavernFile');
+    if (!G('getTavernFile')) missing.push('getTavernFile');
+    if (!G('deleteTavernFile')) missing.push('deleteTavernFile');
+    return missing;
+  }
+  const backupAvailable = () => missingBackupApis().length === 0;
 
   function currentBackupPayload(preserved) {
     const keep = preserved || null;
@@ -5695,9 +6541,19 @@
       err.status = response.status;
       throw err;
     }
+    // 兼容异型返回：Response / 字符串 / 对象 / {data: 字符串|对象}
     let data = null;
-    if (response && typeof response.json === 'function') data = await response.json();
-    else if (response && typeof response.text === 'function') data = JSON.parse(await response.text());
+    const parseText = (text) => {
+      const t = String(text == null ? '' : text);
+      if (t.length > LIMITS.importFileBytes) throw new Error('备份文件太大，已拒绝读取');
+      return JSON.parse(t);
+    };
+    if (typeof response === 'string') data = parseText(response);
+    else if (response && typeof response.json === 'function') data = await response.json();
+    else if (response && typeof response.text === 'function') data = parseText(await response.text());
+    else if (response && typeof response === 'object' && 'data' in response) {
+      data = typeof response.data === 'string' ? parseText(response.data) : response.data;
+    } else if (response && typeof response === 'object') data = response;
     const parsed = parseBackupPayload(data);
     if (!parsed) throw new Error('备份文件内容无法识别');
     return parsed;
@@ -5715,7 +6571,8 @@
       log('无角色卡备份：已合并旧备份的本卡部分');
       return currentBackupPayload(existing);
     } catch (e) {
-      if (e && (e.status === 404 || /HTTP 404/.test(String(e.message || '')))) {
+      if (e && (e.status === 404 || e.status === '404'
+        || /404|not found|no such file|ENOENT|不存在|找不到文件/i.test(String(e.message || '')))) {
         log('无角色卡备份：旧备份不存在，新建备份');
         return currentBackupPayload(null);
       }
@@ -5724,16 +6581,58 @@
     }
   }
 
+  /** 等未提交 mutate/保存清空（有上限）；超时返回 false，调用方跳过/中止不堵死 */
+  async function waitPendingWrites(ms) {
+    const deadline = monoNow() + ms;
+    while ((mutatePendingCount > 0 || savePendingCount > 0) && !disposed) {
+      if (monoNow() >= deadline) return false;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return !disposed;
+  }
+
   /** 条目/设置变更后防抖安排一次自动备份 */
   function scheduleAutoBackup() {
     if (disposed || !isActiveInstance()) return;
-    if (!settings.autoBackup || !backupAvailable() || backupSuppressed) {
+    if (!settings.autoBackup || backupSuppressed) {
       clearLater(backupTimer);
       backupTimer = null;
       return;
     }
+    const missing = missingBackupApis();
+    if (missing.length) {
+      clearLater(backupTimer);
+      backupTimer = null;
+      if (!backupMissingWarned) {
+        backupMissingWarned = true;
+        logWarn(`自动备份不可用：缺 ${missing.join('、')} 接口（需酒馆助手 4.12+），开关保持原设置，接口可用后按此生效`);
+      }
+      return;
+    }
+    backupMissingWarned = false;
     clearLater(backupTimer);
-    backupTimer = later(() => { void doBackup({ silent: true }); }, 1500);
+    backupTimer = later(() => { backupTimer = null; void doBackup({ silent: true }); }, 1500);
+  }
+
+  /** 注入计数备份节流：60 秒内多次注入只合并成一次全量备份 */
+  function scheduleCountBackup() {
+    if (disposed || countBackupTimer) return;
+    countBackupTimer = later(() => {
+      countBackupTimer = null;
+      scheduleAutoBackup();
+    }, 60000);
+  }
+
+  /** 页面隐藏时把待发备份立即发出（完成率不保证，尽力而为） */
+  function flushPendingBackup() {
+    if (disposed || backupSuppressed) return;
+    if (!backupTimer && !countBackupTimer && !backupPending) return;
+    clearLater(backupTimer);
+    backupTimer = null;
+    clearLater(countBackupTimer);
+    countBackupTimer = null;
+    backupPending = false;
+    void doBackup({ silent: true });
   }
 
   /**
@@ -5749,10 +6648,13 @@
       toast('恢复进行中，备份已排队，恢复完成后自动执行');
       return Promise.resolve(false);
     }
-    if (!G('uploadTavernFile')) {
-      if (!silent) toast('自动备份需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
+    const missingApis = missingBackupApis();
+    if (missingApis.length) {
+      logWarn(`备份不可用：缺 ${missingApis.join('、')} 接口（需酒馆助手 4.12+）`);
+      if (!silent) toast(`备份需要酒馆助手 4.12+ 的文件接口（缺 ${missingApis.join('、')}）`, 'warning');
       return Promise.resolve(false);
     }
+    backupMissingWarned = false;
     // 通用池读失败/getter 缺失时内存里是空池+默认设置，备份会覆盖好备份，必须跳过
     if (dataReadFailed.global || !G('getVariables')) {
       logWarn('通用池读取失败或 getVariables 缺失，已跳过备份以免用空数据覆盖旧备份');
@@ -5768,13 +6670,22 @@
     }
     if (backupInFlight) {
       if (silent) backupPending = true;
-      else backupPendingManual = true;
+      else {
+        backupPendingManual = true;
+        toast('备份正在进行中，已排队，完成后自动再备一次');
+      }
       return Promise.resolve(false);
     }
     backupInFlight = true;
     const generation = backupGeneration;
     const run = (async () => {
       try {
+        // 备份等未提交改动落盘，不引用 live 未提交状态
+        if (!(await waitPendingWrites(15000))) {
+          logWarn('备份等待保存超时，已跳过本次备份');
+          if (!silent) toast('保存仍在进行，备份已跳过，请稍候再试', 'warning');
+          return false;
+        }
         const payload = await buildBackupPayloadPreservingCard(
           settings.backupFileName || BACKUP_FILENAME,
         );
@@ -5786,10 +6697,16 @@
           logWarn('备份已被恢复/卸载作废，未上传');
           return false;
         }
-        const base64 = utf8ToBase64(JSON.stringify(payload));
+        if (!isActiveInstance()) { logWarn('实例已卸载/被接管，备份未上传'); return false; }
+        const payloadText = JSON.stringify(payload);
+        if (payloadText.length > 5 * 1024 * 1024) {
+          logWarn(`备份体积较大（约 ${(payloadText.length / 1048576).toFixed(1)}MB），建议精简条目`);
+          setStatus('备份体积较大，建议精简条目');
+        }
+        const base64 = utf8ToBase64(payloadText);
         const actual = await callWithTimeout(G('uploadTavernFile'), [BACKUP_FILENAME, base64], 30000, 'uploadTavernFile');
         // 返回非字符串/非法文件名一律按失败处理：不删旧文件、不更新 lastBackupAt
-        if (typeof actual !== 'string' || !validBackupFileName(actual)) {
+        if (typeof actual !== 'string' || !isOwnBackupFileName(actual)) {
           logError(`uploadTavernFile 返回值不合法（${actual && typeof actual === 'object' ? JSON.stringify(actual) : String(actual)}），按备份失败处理，未删旧文件`);
           if (!silent) toast('备份失败：服务器未返回合法文件名，旧备份保留', 'error');
           return false;
@@ -5812,18 +6729,31 @@
           if (!silent) toast('备份文件已上传，但文件名保存失败', 'warning');
           return false;
         }
+        lastBackupWarning = '';
         if (previous && previous !== actualName && isOwnBackupFileName(previous)) {
           try {
             const fnDelete = G('deleteTavernFile');
-            if (fnDelete) await callWithTimeout(fnDelete, [previous], 30000, 'deleteTavernFile');
-          } catch (e) { logWarn('删除旧备份文件失败（不影响新备份）', e); }
+            if (!fnDelete) throw new Error('deleteTavernFile 接口缺失');
+            if (!isOwnBackupFileName(previous)) throw new Error('旧备份文件名不属于本脚本，拒绝删除');
+            const delResult = await callWithTimeout(fnDelete, [previous], 30000, 'deleteTavernFile');
+            if (isFailureResult(delResult)) throw new Error('deleteTavernFile 返回失败');
+          } catch (e) {
+            // 删旧失败不能只记日志还报完成：状态栏与设置页留痕
+            logWarn('删除旧备份文件失败（不影响新备份）', e);
+            lastBackupWarning = `旧备份文件「${previous}」删除失败，users/files/ 里可能多留一份，详情见日志`;
+            setStatus(`备份完成，但${lastBackupWarning}`);
+            if (!silent) toast(`备份完成，但${lastBackupWarning}`, 'warning');
+            return true;
+          }
         }
         log(`自动备份完成：${actualName}（通用 ${payload.global.length} 条，本卡 ${payload.card ? payload.card.length : '无卡'} 条）`);
         if (!silent) toast('备份完成', 'success');
         return true;
       } catch (e) {
         logError('自动备份失败', e);
-        if (!silent) toast('备份失败：' + (e && e.message ? e.message : e), 'error');
+        const quotaHint = /quota|space|too large|413|容量|空间/i.test(String(e && e.message || ''))
+          ? '（可能是存档空间不足，建议导出后精简条目再备份）' : '';
+        if (!silent) toast('备份失败：' + (e && e.message ? e.message : e) + quotaHint, 'error');
         return false;
       } finally {
         backupInFlight = false;
@@ -5848,21 +6778,35 @@
       toast('恢复正在进行中，请稍候', 'warning');
       return;
     }
-    if (!G('getTavernFile')) {
-      toast('从备份恢复需要酒馆助手 4.12+（当前版本没有文件接口）', 'warning');
+    const missingApis = missingBackupApis();
+    if (missingApis.length) {
+      logWarn(`从备份恢复不可用：缺 ${missingApis.join('、')} 接口（需酒馆助手 4.12+）`);
+      toast(`从备份恢复需要酒馆助手 4.12+ 的文件接口（缺 ${missingApis.join('、')}）`, 'warning');
       return;
     }
+    // 恢复开始前已有待执行自动备份：取消/失败也不能把它丢掉
+    const owedBackup = backupPending || !!backupTimer || !!countBackupTimer;
     restoreInFlight = true;
     backupSuppressed = true;
     clearLater(backupTimer);
     backupTimer = null;
+    clearLater(countBackupTimer);
+    countBackupTimer = null;
     backupPending = false;
     let succeeded = false;
     try {
-      // 等在途备份落盘后再读备份，旧上传不会在恢复后覆盖
+      // 等在途备份落盘后再读备份（有上限，超时中止并复位标志，不永久堵死）
       if (backupInFlightPromise) {
-        try { await backupInFlightPromise; } catch (e) { /* 备份失败不挡恢复 */ }
+        const waited = await Promise.race([
+          backupInFlightPromise.then(() => true, () => true),
+          new Promise((r) => setTimeout(() => r(false), 45000)),
+        ]);
+        if (!waited) {
+          toast('备份仍在进行，恢复已中止，请稍候再试', 'warning');
+          return;
+        }
       }
+      if (disposed) return;
       backupGeneration++;
       succeeded = await restoreFromBackupInner();
     } finally {
@@ -5871,7 +6815,7 @@
       if (backupPendingManual && !disposed) {
         backupPendingManual = false;
         void doBackup({ silent: false });
-      } else if (succeeded) {
+      } else if (succeeded || owedBackup) {
         scheduleAutoBackup();
       }
     }
@@ -5906,9 +6850,20 @@
       return false;
     }
 
-    const when = backup.backedUpAt
-      ? new Date(backup.backedUpAt).toLocaleString('zh-CN', { hour12: false })
-      : '未知时间';
+    if (disposed || !isActiveInstance()) return false;
+    const when = formatBackedUpAt(backup.backedUpAt) || '未知时间';
+    // 超限条目逐条拒绝（与 JSON 导入同一口径），确认框先报数
+    const dropOversized = (list) => (Array.isArray(list)
+      ? list.filter((e) => !entryOversized(e)) : list);
+    const droppedGlobal = backup.global ? backup.global.length - dropOversized(backup.global).length : 0;
+    const droppedCard = backup.card ? backup.card.length - dropOversized(backup.card).length : 0;
+    backup.global = dropOversized(backup.global);
+    backup.card = dropOversized(backup.card);
+    const droppedTotal = droppedGlobal + (cardStore ? droppedCard : 0);
+    if (droppedTotal) logWarn(`恢复将拒绝 ${droppedTotal} 条超限条目`);
+    if (backup.groupTruncatedCount) {
+      logWarn(`恢复有 ${backup.groupTruncatedCount} 条分组名超过 30 字，将截断`);
+    }
     const cardLine = backup.card == null
       ? '本卡池：备份时没有打开角色卡，不恢复'
       : `本卡池 ${backup.card.length} 条${backup.cardName ? `（来自「${backup.cardName}」）` : ''}`
@@ -5924,6 +6879,11 @@
       cardLine + '。',
       el('br'),
       backup.settings ? '设置也会恢复为备份时的样子。' : '备份里没有设置，不恢复设置。',
+      el('br'),
+      '本卡部分可能来自更早一次备份（无卡备份时会合并旧备份的本卡部分），请核对条数与卡名。',
+      droppedTotal ? `有 ${droppedTotal} 条超过长度上限，恢复时将拒绝导入。` : null,
+      backup.groupTruncatedCount
+        ? `有 ${backup.groupTruncatedCount} 条分组名超过 30 字，恢复时将截断。` : null,
       '恢复前会把当前数据另存为 prerestore 备份文件。',
     ], { danger: true, okText: '确认恢复', stack: true });
     if (!ok) return false;
@@ -5940,10 +6900,14 @@
         : BACKUP_PRERESTORE_FILENAME;
       const preActual = await callWithTimeout(fnUpload,
         [preName, utf8ToBase64(JSON.stringify(prePayload))], 30000, 'uploadTavernFile');
-      if (typeof preActual !== 'string' || !validBackupFileName(preActual)) {
+      if (typeof preActual !== 'string' || !isOwnBackupFileName(preActual)) {
         throw new Error('uploadTavernFile 未返回合法文件名，另存未确认成功');
       }
       prerestoreProtected = true;
+      if (preName !== BACKUP_PRERESTORE_FILENAME
+        && !prerestoreRetryFiles.includes(preActual)) {
+        prerestoreRetryFiles.push(preActual);
+      }
       log(`恢复前已另存当前数据：${preActual}`
         + (preName !== BACKUP_PRERESTORE_FILENAME ? '（保留原 prerestore 不覆盖）' : ''));
       if (preName !== BACKUP_PRERESTORE_FILENAME) {
@@ -5968,9 +6932,10 @@
             backup.importedWorldbookEntries.global,
           );
         }
-      }, { expectedStore: captured.global, skipBackup: true });
+      }, { expectedStore: captured.global, skipBackup: true, quiet: true });
       if (!res.ok) { toast('恢复通用池失败，已中止（尚未恢复任何部分）', 'error'); return false; }
       completed.push('通用池');
+      clearUndoBar();   // 任一部分恢复成功后，旧撤销条指向的数据已不存在
     }
     if (backup.card && captured.card) {
       if (!checkStage('card')) return false;
@@ -5981,12 +6946,13 @@
             backup.importedWorldbookEntries.card,
           );
         }
-      }, { expectedStore: captured.card, skipBackup: true });
+      }, { expectedStore: captured.card, skipBackup: true, quiet: true });
       if (!res.ok) {
         toast(`恢复本卡池失败（已完成：${completed.join('、') || '无'}）`, 'error');
         return false;
       }
       completed.push('本卡池');
+      clearUndoBar();
     }
     if (backup.settings) {
       if (!checkStage('global')) return false;
@@ -5997,7 +6963,7 @@
       restored.backupFileName = keepFileName || restored.backupFileName;
       restored.lastBackupAt = Math.max(keepLastBackupAt || 0, restored.lastBackupAt || 0);
       settings = restored;
-      const saved = await saveStore('global', captured.global);
+      const saved = await saveStore('global', captured.global, { quiet: true });
       if (!saved || globalStore !== captured.global) {
         if (settings === restored) settings = oldSettings;
         buildBall();
@@ -6007,15 +6973,37 @@
         return false;
       }
       completed.push('设置');
+      clearUndoBar();
       buildBall();
       applyThemeAll();
+      if (settingsFormRefresh) settingsFormRefresh();   // 表单旧值不能再覆盖恢复结果
     }
     prerestoreProtected = false;
+    // 清理本会话旧的时间戳 prerestore 重试文件，只留最近一份
+    if (prerestoreRetryFiles.length > 1) {
+      const staleFiles = prerestoreRetryFiles.splice(0, prerestoreRetryFiles.length - 1);
+      const fnDelete = G('deleteTavernFile');
+      for (const name of staleFiles) {
+        try {
+          if (!fnDelete) throw new Error('deleteTavernFile 接口缺失');
+          if (!isOwnBackupFileName(name)) throw new Error('文件名不属于本脚本，拒绝删除');
+          const delResult = await callWithTimeout(fnDelete, [name], 30000, 'deleteTavernFile');
+          if (isFailureResult(delResult)) throw new Error('deleteTavernFile 返回失败');
+          log(`已清理旧 prerestore 重试文件：${name}`);
+        } catch (e) {
+          logWarn(`清理旧 prerestore 重试文件「${name}」失败`, e);
+          lastBackupWarning = `旧 prerestore 文件「${name}」清理失败，详情见日志`;
+        }
+      }
+    }
+    if (settingsFormRefresh) settingsFormRefresh();
     state.groupFilter = null;
     state.selectedId = null;
     renderAll();
-    setStatus('已从备份恢复');
-    toast('已从备份恢复', 'success');
+    const dropText = (droppedTotal ? `（拒绝超限 ${droppedTotal} 条）` : '')
+      + (backup.truncatedCount ? `（备份超上限截断 ${backup.truncatedCount} 条）` : '');
+    setStatus(`已从备份恢复${dropText}`);
+    toast(`已从备份恢复${dropText}`, 'success');
     log(`已从备份恢复（备份时间 ${when}）`);
     return true;
   }
@@ -6067,22 +7055,33 @@
 
     const canBackup = backupAvailable();
     const autoBackupBox = el('input', { type: 'checkbox' });
-    autoBackupBox.checked = !!settings.autoBackup && canBackup;
+    // 无文件接口时开关保持存储的勾选态仅禁用，显示与存储一致，接口可用后按此生效
+    autoBackupBox.checked = !!settings.autoBackup;
     autoBackupBox.disabled = !canBackup;
     const backupStatus = el('div', { class: 'rpt-hint' });
     const refreshBackupStatus = () => {
+      const contentNote = '备份内容：通用池与本卡池条目、世界书导入记录、设置。';
       if (!canBackup) {
-        backupStatus.textContent = '当前酒馆助手没有文件接口，自动备份不可用（需要酒馆助手 4.12+）。手动导出条目不受影响。';
+        backupStatus.textContent = `当前酒馆助手缺 ${missingBackupApis().join('、')} 接口，自动备份不可用（需要酒馆助手 4.12+）；开关保持你原来的设置，接口可用后按此生效。手动导出条目不受影响。${contentNote}`;
       } else if (settings.lastBackupAt) {
-        backupStatus.textContent = `上次备份：${new Date(settings.lastBackupAt).toLocaleString('zh-CN', { hour12: false })}（文件 ${settings.backupFileName || BACKUP_FILENAME}，在酒馆存档 users/files/ 里）`;
+        backupStatus.textContent = `上次备份：${new Date(settings.lastBackupAt).toLocaleString('zh-CN', { hour12: false })}（文件 ${settings.backupFileName || BACKUP_FILENAME}，在酒馆存档 users/files/ 里）。${contentNote}`;
       } else {
-        backupStatus.textContent = '还没有备份过。开启后条目或设置变更会自动备份到酒馆存档 users/files/。';
+        backupStatus.textContent = `还没有备份过。条目或设置变更后会自动备份到酒馆存档 users/files/。${contentNote}`;
       }
+      if (lastBackupWarning) backupStatus.textContent += `注意：${lastBackupWarning}。`;
     };
     refreshBackupStatus();
 
     const aiBox = el('input', { type: 'checkbox' });
     aiBox.checked = !!settings.aiNpcExtract;
+    let settingsToken = 0;
+    let settingsSaving = false;
+    let settingsActionBusy = false;   // 设置页动作互斥：备份/恢复/子弹窗不并发
+    const runSettingsAction = async (fn) => {
+      if (settingsActionBusy || settingsSaving) { toast('设置操作正在进行中，请稍候', 'warning'); return; }
+      settingsActionBusy = true;
+      try { await fn(); } finally { settingsActionBusy = false; }
+    };
 
     const body = el('div', {}, [
       el('div', { class: 'rpt-hint', style: 'margin-bottom:12px;' }, [
@@ -6116,39 +7115,41 @@
       el('div', { class: 'rpt-field' }, [
         el('label', { class: 'rpt-label', for: 'rpt-setting-hotkey', text: '打开/关闭面板快捷键' }),
         hotkeySelect,
-        el('div', { class: 'rpt-hint', text: '面板打开时可用 ↑↓ 选条目、Enter 注入、Esc 关闭。若与浏览器或其他扩展冲突，换一个或关闭。' }),
+        el('div', { class: 'rpt-hint', text: '面板打开时可用 ↑↓ 选条目、Enter 注入、Esc 关闭。若与浏览器或其他扩展冲突，换一个或关闭。注意：Firefox 里 Ctrl+Shift+P 可能打开隐私窗口；Ctrl+. 可能与输入法切换冲突。' }),
       ]),
       el('hr', { style: 'border:none;border-top:1px solid var(--rpt-border);margin:14px 0;' }),
 
       el('div', { class: 'rpt-row' }, [
-        el('label', {}, [autoBackupBox, ' 自动备份条目与设置到酒馆 files']),
+        el('label', {}, [autoBackupBox, ' 自动备份条目与设置到酒馆 files（默认开）']),
       ]),
       backupStatus,
       el('div', { class: 'rpt-row' }, [
         el('button', {
           class: 'rpt-btn', text: '立即备份', type: 'button',
-          onclick: async (e) => {
-            e.target.disabled = true;
-            await doBackup({ silent: false });
-            refreshBackupStatus();
-            e.target.disabled = false;
+          onclick: (e) => {
+            void runSettingsAction(() => runModalBusy(settingsToken, async () => {
+              e.target.disabled = true;
+              await doBackup({ silent: false });
+              refreshBackupStatus();
+              e.target.disabled = false;
+            }));
           },
         }),
         el('button', {
           class: 'rpt-btn', text: '从备份恢复…', type: 'button',
-          onclick: () => { void restoreFromBackup(); },
+          onclick: () => { void runSettingsAction(() => runModalBusy(settingsToken, () => restoreFromBackup())); },
         }),
       ]),
       el('div', { class: 'rpt-row' }, [
         el('label', {}, [aiBox, ' AI 辅助 NPC 提取（批量导入里多一个按钮）']),
       ]),
-      el('div', { class: 'rpt-hint', text: '开启后，NPC列表里可让当前酒馆模型从开场白与近期聊天提取人名。会把文本发给当前模型，可能产生 API 费用；默认关闭，纯本地扫描不受影响。' }),
+      el('div', { class: 'rpt-hint', text: '开启后，NPC列表里可让当前酒馆模型从开场白与近期聊天提取人名（只取未隐藏楼层）。会把文本发给当前模型，可能产生 API 费用；generateRaw 缺失时直接用 generate（带当前预设），generateRaw 失败时自动降级 generate 重试，可能产生第二份费用。默认关闭，纯本地扫描不受影响。' }),
       el('hr', { style: 'border:none;border-top:1px solid var(--rpt-border);margin:14px 0;' }),
 
       el('div', { class: 'rpt-row' }, [
-        el('button', { class: 'rpt-btn', text: '📚 预设库', type: 'button', onclick: openLibraryDialog }),
-        el('button', { class: 'rpt-btn', text: '导出条目…', type: 'button', onclick: openExportDialog }),
-        el('button', { class: 'rpt-btn', text: '导入条目…', type: 'button', onclick: openImportJson }),
+        el('button', { class: 'rpt-btn', text: '📚 预设库', type: 'button', onclick: () => { if (!settingsSaving && !settingsActionBusy) openLibraryDialog(); } }),
+        el('button', { class: 'rpt-btn', text: '导出条目…', type: 'button', onclick: () => { if (!settingsSaving && !settingsActionBusy) openExportDialog(); } }),
+        el('button', { class: 'rpt-btn', text: '导入条目…', type: 'button', onclick: () => { if (!settingsSaving && !settingsActionBusy) openImportJson(); } }),
       ]),
 
       el('div', { class: 'rpt-hint' }, [
@@ -6168,25 +7169,31 @@
 
       el('div', { class: 'rpt-danger-zone' }, [
         el('div', { style: 'font-weight:600;margin-bottom:6px;' }, ['危险操作']),
-        el('button', { class: 'rpt-btn rpt-danger', text: '清空数据…', type: 'button', onclick: openClearData }),
+        el('button', { class: 'rpt-btn rpt-danger', text: '清空数据…', type: 'button', onclick: () => { if (!settingsSaving && !settingsActionBusy) openClearData(); } }),
         el('div', { class: 'rpt-hint', text: '清空前建议先导出备份。' }),
       ]),
 
       el('div', { class: 'rpt-hint' }, [
         `企鹅提词板 v${SCRIPT_VERSION}`,
         el('br'),
-        '要求 SillyTavern 1.18+ / 酒馆助手 4.x+',
+        '要求 SillyTavern 1.18+ / 酒馆助手 4.0.0+',
       ]),
     ]);
 
     const openedStore = globalStore;
+    const settingsSnapshot = () => JSON.stringify([
+      modeSelect.value, sepSelect.value, autoClose.checked, showBall.checked,
+      themeSelect.value, sortSelect.value, hotkeySelect.value,
+      autoBackupBox.checked, aiBox.checked,
+    ]);
+    let initialSettings = settingsSnapshot();
     const save = async () => {
       if (globalStore !== openedStore) {
         toast('聊天或角色卡已切换，请关掉弹窗重新操作', 'warning');
         return false;
       }
-      const oldSettings = settings;
-      const next = Object.assign({}, settings, {
+      // 入口捕获全部表单值，保存中禁用控件与子弹窗按钮，防一半快照一半现读/串操作
+      const captured = {
         injectMode: modeSelect.value,
         appendSeparator: sepSelect.value,
         autoCloseAfterInject: autoClose.checked,
@@ -6195,11 +7202,24 @@
         sortMode: sortSelect.value,
         hotkey: hotkeySelect.value,
         aiNpcExtract: aiBox.checked,
-      });
-      if (canBackup) next.autoBackup = autoBackupBox.checked;
+        autoBackup: autoBackupBox.checked,
+      };
+      const oldSettings = settings;
+      const next = Object.assign({}, settings, captured);
+      if (!canBackup) next.autoBackup = settings.autoBackup;
       settings = sanitizeSettings(next);
       const applied = settings;
-      const saveRes = await awaitSave('global', openedStore);
+      settingsSaving = true;
+      const controls = [...body.querySelectorAll('button,input,select,textarea')];
+      const priorDisabled = controls.map((c) => !!c.disabled);
+      for (const c of controls) c.disabled = true;
+      let saveRes;
+      try {
+        saveRes = await awaitSave('global', openedStore);
+      } finally {
+        settingsSaving = false;
+        controls.forEach((c, i) => { c.disabled = priorDisabled[i]; });
+      }
       if (saveRes.timedOut) return false;
       const ok = saveRes.ok;
       if (!ok || globalStore !== openedStore) {
@@ -6223,15 +7243,25 @@
       return true;
     };
 
-    const settingsSnapshot = () => JSON.stringify([
-      modeSelect.value, sepSelect.value, autoClose.checked, showBall.checked,
-      themeSelect.value, sortSelect.value, hotkeySelect.value,
-      autoBackupBox.checked, aiBox.checked,
-    ]);
-    const initialSettings = settingsSnapshot();
+    // 恢复成功后刷新表单控件、脏检查快照与备份状态行，旧值不再覆盖恢复结果
+    const refreshForm = () => {
+      modeSelect.value = settings.injectMode;
+      sepSelect.value = settings.appendSeparator || 'newline';
+      autoClose.checked = !!settings.autoCloseAfterInject;
+      showBall.checked = !!settings.showFloatingBall;
+      themeSelect.value = settings.theme || 'auto';
+      sortSelect.value = settings.sortMode || 'created';
+      hotkeySelect.value = settings.hotkey || 'alt+p';
+      autoBackupBox.checked = !!settings.autoBackup;
+      aiBox.checked = !!settings.aiNpcExtract;
+      refreshBackupStatus();
+      initialSettings = settingsSnapshot();
+    };
+    settingsFormRefresh = refreshForm;
     showModal({
       title: '设置',
       contentEl: body,
+      onClose: () => { if (settingsFormRefresh === refreshForm) settingsFormRefresh = null; },
       confirmClose: () => (settingsSnapshot() !== initialSettings
         ? '设置已经修改但还没有保存，关闭会丢弃这些修改。' : ''),
       buttons: [
@@ -6239,6 +7269,7 @@
         { text: '保存', primary: true, onClick: save },
       ],
     });
+    settingsToken = state.openModalToken;
   }
 
   /* ==================== 清空数据 ==================== */
@@ -6252,7 +7283,7 @@
     const res = await mutateStore(pool, (live) => {
       live.entries = [];
       live.importedWorldbookEntries = Object.create(null);
-    }, captured ? { expectedStore: captured } : {});
+    }, captured ? { expectedStore: captured, quiet: true } : { quiet: true });
     if (res.ok) {
       renderAll();
       setStatus(`已清空「${poolName(pool)}」池`);
@@ -6315,11 +7346,13 @@
     const makeBtn = (text, which, disabled) => {
       const btn = el('button', {
         class: 'rpt-btn rpt-danger', text, type: 'button',
-        onclick: async () => {
-          btn.disabled = true;
-          const ok = await clearPools(which);
-          btn.disabled = !!disabled;
-          if (ok) closeModal(clearToken);   // 回到设置弹窗（压栈恢复）
+        onclick: () => {
+          void runModalBusy(clearToken, async () => {
+            btn.disabled = true;
+            const ok = await clearPools(which);
+            btn.disabled = !!disabled;
+            if (ok) closeModal(clearToken);   // 回到设置弹窗（压栈恢复）
+          });
         },
       });
       btn.disabled = !!disabled;
@@ -6431,7 +7464,7 @@
   function getCurrentCardName() {
     try {
       const fn = G('getCurrentCharacterName');
-      if (fn) return fn() || '';
+      if (fn) return safeNameValue(fn(), 'getCurrentCharacterName');
     } catch (e) { /* ignore */ }
     return '';
   }
@@ -6442,7 +7475,7 @@
    * 任何一步对不上都返回空数组——排除名单少几个名字只是候选多几个，
    * 绝不能让 NPC 扫描因为这里抛错而中断。
    */
-  function getGroupMemberNames() {
+  function getGroupMemberNames(notes) {
     try {
       const st = host.SillyTavern;
       if (!st || typeof st.getContext !== 'function') return [];
@@ -6451,6 +7484,7 @@
       const group = ctx.groups.find((g) => g && String(g.id) === String(ctx.groupId));
       if (!group || !Array.isArray(group.members)) {
         logWarn('群聊成员映射失败：找不到当前群组或成员列表，NPC 扫描未排除群成员');
+        if (Array.isArray(notes)) notes.push('群成员读取失败，未排除群成员');
         return [];
       }
       const byAvatar = new Map();
@@ -6466,10 +7500,12 @@
       }
       if (unmapped.length) {
         logWarn(`群聊成员映射失败：${unmapped.length} 个成员找不到对应角色（${unmapped.slice(0, 3).join('、')}）`);
+        if (Array.isArray(notes)) notes.push(`群成员映射失败（${unmapped.length} 个未排除）`);
       }
       return names;
     } catch (e) {
       logWarn('读取群聊成员失败，NPC 扫描未排除群成员', e);
+      if (Array.isArray(notes)) notes.push('群成员读取失败，未排除群成员');
       return [];
     }
   }
@@ -6477,7 +7513,9 @@
   function downloadJson(payload, which, count) {
     const text = JSON.stringify(payload, null, 2);
     const suffix = which === 'both' ? '全部' : poolName(which);
-    const stamp = new Date().toISOString().slice(0, 10);
+    const nowDate = new Date();
+    const stamp = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}`
+      + `-${String(nowDate.getDate()).padStart(2, '0')}`;   // 本地日期，不用 UTC 日期
     try {
       const blob = new Blob([text], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -6488,7 +7526,7 @@
       a.click();
       a.remove();
       later(() => { try { guardThenable(URL.revokeObjectURL(url), 'revokeObjectURL'); } catch (e) { /* ignore */ } }, 2000);
-      toast(`已导出 ${count} 条`, 'success');
+      toast(`已生成导出文件（${count} 条），若浏览器拦截下载请检查下载栏`, 'success');
     } catch (e) {
       // 下载不可用（某些内嵌环境）：退回复制到剪贴板；确认成功后才报"已复制"，失败走默认错误提示
       copyToClipboard(text).then((ok) => {
@@ -6512,6 +7550,7 @@
       const f = fileInput.files && fileInput.files[0];
       if (!f) return;
       if (Number.isFinite(f.size) && f.size > LIMITS.importFileBytes) {
+        logWarn(`导入文件被拒绝：${f.size} 字节超过上限 ${LIMITS.importFileBytes} 字节`);
         toast(`导入文件太大：${(f.size / 1024 / 1024).toFixed(1)}MB，上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
         return;
       }
@@ -6551,19 +7590,28 @@
     ]);
 
     const doImport = async () => {
-      if (area.value.length > LIMITS.importFileBytes) {
-        toast(`导入内容太大：约 ${(area.value.length / 1024 / 1024).toFixed(1)}MB，上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
+      const text = area.value;   // 入口捕获，解析期间改粘贴框不影响本次
+      if (text.length > LIMITS.importFileBytes) {
+        toast(`导入内容太大：上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
+        return false;
+      }
+      const byteLength = utf8ByteLength(text);
+      if (byteLength > LIMITS.importFileBytes) {
+        logWarn(`导入内容被拒绝：${byteLength} 字节超过上限 ${LIMITS.importFileBytes} 字节`);
+        toast(`导入内容太大：约 ${(byteLength / 1024 / 1024).toFixed(1)}MB（按 UTF-8 字节算），上限 ${LIMITS.importFileBytes / 1024 / 1024}MB`, 'error');
         return false;
       }
       let data;
       try {
-        data = JSON.parse(area.value);
+        data = JSON.parse(text);
       } catch (e) {
+        logWarn('导入 JSON 解析失败', e);
         toast('JSON 解析失败：' + (e && e.message ? e.message : e), 'error');
         return false;
       }
       const parsed = parseImportPayload(data);
       if (!parsed) {
+        logWarn('导入被拒绝：JSON 里没有 global / card / entries 条目字段');
         toast('这份 JSON 里没有可导入的条目（缺少 global / card / entries 字段）', 'error');
         return false;
       }
@@ -6576,16 +7624,18 @@
       // incoming 条目带全局索引：冲突选择按索引记录，同名多条不共用键
       const totalIncoming = (parsed.global || []).length + (parsed.card || []).length;
       if (totalIncoming > LIMITS.importEntries) {
+        logWarn(`导入被拒绝：${totalIncoming} 条超过单次上限 ${LIMITS.importEntries} 条`);
         toast(`导入条目太多：${totalIncoming} 条，单次最多 ${LIMITS.importEntries} 条`, 'error');
         return false;
       }
+      const groupTruncated = countGroupTruncatedEntries(parsed.global)
+        + countGroupTruncatedEntries(parsed.card);
+      if (groupTruncated) {
+        warnings.push(`${groupTruncated} 条分组名超过 30 字，导入时将截断`);
+        logWarn(`导入有 ${groupTruncated} 条分组名超过 30 字，将截断`);
+      }
       const dropOversized = (list) => {
-        const kept = list.filter((e) => {
-          const r = e && typeof e === 'object' ? e : {};
-          return String(r.title || '').length <= LIMITS.entryTitle
-            && String(r.desc || '').length <= LIMITS.entryDesc
-            && String(r.content || '').length <= LIMITS.entryContent;
-        });
+        const kept = list.filter((e) => !entryOversized(e));
         const dropped = list.length - kept.length;
         if (dropped) {
           warnings.push(`${dropped} 条超过长度上限（标题 ${LIMITS.entryTitle} / 描述 ${LIMITS.entryDesc} / 内容 ${LIMITS.entryContent} 字），已拒绝导入`);
@@ -6609,6 +7659,7 @@
       const cardAvailable = !!cardStore;
       const sourceCardName = parsed.cardName || '';
       const completedPools = new Set();
+      const cumulative = { added: 0, replaced: 0, skipped: 0 };   // 含先前已成功池，重试后报累计
 
       const plan = (which) => {
         const out = { global: [], card: [] };
@@ -6708,8 +7759,8 @@
           listBox.appendChild(el('div', { class: 'rpt-check-item' }, [
             el('div', { class: 'rpt-check-main' }, [
               el('div', { class: 'rpt-check-name', text: `${item.entry.title}　（${poolName(pool)}池）` }),
-              el('div', { class: 'rpt-check-preview', text: `我的：${dup.content || '（空）'}` }),
-              el('div', { class: 'rpt-check-preview', text: `对方：${item.entry.content || '（空）'}` }),
+              el('div', { class: 'rpt-check-preview', dir: 'auto', text: `我的：${sliceSafe(dup.content || '（空）', 200)}` }),
+              el('div', { class: 'rpt-check-preview', dir: 'auto', text: `对方：${sliceSafe(item.entry.content || '（空）', 200)}` }),
               sel,
             ]),
           ]));
@@ -6737,7 +7788,16 @@
       const apply = async () => {
         const which = targetSelect.value;
         const p = plan(which);
-        // 每次尝试计数重置，incoming 深拷贝，重试不被上次改动污染
+        for (const pool of ['global', 'card']) {
+          const store = pool === 'card' ? cardStore : globalStore;
+          if (store && p[pool].length && store.entries.length + p[pool].length > LIMITS.poolEntries
+            && !completedPools.has(pool)) {
+            toast(`「${poolName(pool)}」池将超过上限 ${LIMITS.poolEntries} 条，请先精简或分批导入`, 'warning');
+            return false;
+          }
+        }
+        const capturedResolutions = new Map(resolutions);   // 入口捕获冲突选择
+        // 本次计数与累计计数分开：重试成功时完成文案含先前已成功池
         let added = 0;
         let replaced = 0;
         let skipped = 0;
@@ -6746,12 +7806,17 @@
         for (const pool of ['global', 'card']) {
           const list = p[pool];
           if (!list.length || completedPools.has(pool)) continue;
-          if (!storeStillValid(pool, captured[pool])) {
+          if (!storeStillValid(pool, captured[pool], true)) {
             if (completedPools.size || doneThisRun.length) {
-              toast(`导入部分完成：${[...completedPools].map((x) => `${poolName(x)}池`).join('、')}已导入，${poolName(pool)}池未导入`, 'warning');
+              toast(`导入部分完成：${[...completedPools].map((x) => `${poolName(x)}池`).join('、')}已导入（累计新增 ${cumulative.added}，覆盖 ${cumulative.replaced}），${poolName(pool)}池未导入`, 'warning');
+            } else {
+              toast('导入已中止：聊天或角色卡已切换', 'error');
             }
             return false;
           }
+          let poolAdded = 0;
+          let poolReplaced = 0;
+          let poolSkipped = 0;
           const seenInFile = new Set();
           const res = await mutateStore(pool, (live) => {
             // id Set + title Map 索引，5000 条导入不逐条全表扫描
@@ -6772,47 +7837,58 @@
                 titleIndex.set(titleKey, live.entries.length);
                 idSet.add(entry.id);
                 live.entries.push(entry);
-                added++;
+                poolAdded++;
                 seenInFile.add(titleKey);
                 continue;
               }
               const key = `${pool}::${item.index}`;
-              const how = resolutions.has(key) ? resolutions.get(key)
+              const how = capturedResolutions.has(key) ? capturedResolutions.get(key)
                 : (seenInFile.has(titleKey) ? 'both' : 'skip');
               seenInFile.add(titleKey);
               if (how === 'theirs') {
                 entry.id = live.entries[idx].id;
                 live.entries[idx] = entry;
-                replaced++;
+                poolReplaced++;
               } else if (how === 'both') {
                 entry.title = allocateTitle(entry.title);
                 entry.id = newId();
                 titleIndex.set(compareKey(entry.title), live.entries.length);
                 idSet.add(entry.id);
                 live.entries.push(entry);
-                added++;
+                poolAdded++;
               } else {
-                skipped++;
+                poolSkipped++;
               }
             }
-          }, { expectedStore: captured[pool] });
+          }, { expectedStore: captured[pool], quiet: true });
           if (!res.ok) {
             const done = [...completedPools, ...doneThisRun];
             if (done.length) {
-              toast(`导入部分完成：${done.map((x) => `${poolName(x)}池`).join('、')}已导入（新增 ${added}，覆盖 ${replaced}），${poolName(pool)}池失败，可重试`, 'warning');
+              toast(`导入部分完成：${done.map((x) => `${poolName(x)}池`).join('、')}已导入（本次新增 ${added}，覆盖 ${replaced}；累计新增 ${cumulative.added}，覆盖 ${cumulative.replaced}），${poolName(pool)}池失败，可重试`, 'warning');
               logWarn(`导入部分完成：已完成 ${done.join('、')}，${pool} 失败`);
             } else {
               toast('导入已中止：数据池被切换或保存失败', 'error');
             }
             return false;
           }
+          added += poolAdded;
+          replaced += poolReplaced;
+          skipped += poolSkipped;
+          cumulative.added += poolAdded;
+          cumulative.replaced += poolReplaced;
+          cumulative.skipped += poolSkipped;
           completedPools.add(pool);
           doneThisRun.push(pool);
         }
         renderAll();
         const warnText = warnings.length ? `（${warnings.join('；')}）` : '';
-        setStatus(`导入完成：新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}`);
-        toast(`导入完成：新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}${warnText}`, 'success');
+        const isRetry = cumulative.added !== added || cumulative.replaced !== replaced
+          || cumulative.skipped !== skipped;
+        const countText = isRetry
+          ? `本次新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}；累计新增 ${cumulative.added}，覆盖 ${cumulative.replaced}${cumulative.skipped ? `，跳过 ${cumulative.skipped}` : ''}`
+          : `新增 ${added}，覆盖 ${replaced}${skipped ? `，跳过 ${skipped}` : ''}`;
+        setStatus(`导入完成：${countText}`);
+        toast(`导入完成：${countText}${warnText}`, 'success');
         return true;
       };
 
@@ -6859,28 +7935,37 @@
 
   /* ==================== 入口与生命周期 ==================== */
 
+  const scriptButtonHandler = () => togglePanel(true);   // 入口主动点击不受防重开影响
   function registerScriptButton() {
     const appendBtns = GScript('appendInexistentScriptButtons');
     const getBtnEvent = GScript('getButtonEvent');
     const eventOn = GScript('eventOn');
     if (appendBtns && getBtnEvent && eventOn) {
       try {
-        guardThenable(appendBtns([{ name: BUTTON_NAME, visible: true }]), 'appendInexistentScriptButtons');
+        let fallbackDone = false;
+        const fallback = (label, e) => {
+          if (fallbackDone || disposed || !isActiveInstance()) return;
+          fallbackDone = true;
+          logError(`${label}，改用输入框旁的按钮`, e);
+          toast('企鹅提词板：脚本按钮注册失败，已改用输入框旁的按钮', 'warning');
+          injectFallbackEntry();
+        };
+        const appendRet = appendBtns([{ name: BUTTON_NAME, visible: true }]);
+        if (isFailureResult(appendRet)) { fallback('脚本按钮添加返回失败'); return false; }
+        if (appendRet && typeof appendRet.then === 'function') {
+          Promise.resolve(appendRet).catch((e) => fallback('脚本按钮添加异步失败', e));
+        }
         scriptButtonEvent = getBtnEvent(BUTTON_NAME);
         if (typeof scriptButtonEvent !== 'string' || !scriptButtonEvent) {
           logWarn('getButtonEvent 返回的不是合法事件名，改用输入框旁的按钮');
           scriptButtonEvent = null;
           return false;
         }
-        const ret = eventOn(scriptButtonEvent, togglePanel);
+        const ret = eventOn(scriptButtonEvent, scriptButtonHandler);
+        if (isFailureResult(ret)) { fallback('脚本按钮事件注册返回失败'); return false; }
         scriptButtonRegistration = ret;
         if (ret && typeof ret.then === 'function') {
-          Promise.resolve(ret).catch((e) => {
-            if (disposed || !isActiveInstance()) return;
-            logError('脚本按钮事件注册异步失败，改用输入框旁的按钮', e);
-            toast('企鹅提词板：脚本按钮注册失败，已改用输入框旁的按钮', 'warning');
-            injectFallbackEntry();
-          });
+          Promise.resolve(ret).catch((e) => fallback('脚本按钮事件注册异步失败', e));
         }
         log(`已注册脚本按钮「${BUTTON_NAME}」`);
         return true;
@@ -6907,12 +7992,13 @@
     });
     entry.style.cssText = 'cursor:pointer;display:flex;align-items:center;justify-content:center;width:28px;height:28px;font-size:16px;';
     applyTheme(entry);
-    entry.addEventListener('click', togglePanel);
+    entry.addEventListener('click', () => togglePanel(true));
     entry.addEventListener('keydown', (e) => {
+      if (e.repeat) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       e.preventDefault();
       e.stopPropagation();
-      togglePanel();
+      togglePanel(true);
     });
 
     try {
@@ -6953,6 +8039,11 @@
       if (!isActiveInstance()) return;
       if (e.target && e.target.id === 'send_textarea') noteSendTextareaFocus();
     });
+    // 页面隐藏时待发备份立即发出（防抖/计数节流不攒到下次打开）
+    onPage(doc, 'visibilitychange', () => {
+      if (!isActiveInstance()) return;
+      if (doc.visibilityState === 'hidden' || doc.hidden) flushPendingBackup();
+    });
     // 点击面板外部关闭（弹窗打开时不生效；点悬浮球/入口按钮/输入区不算外部）
     onPage(doc, 'mousedown', (e) => {
       if (!isActiveInstance()) return;
@@ -6967,11 +8058,19 @@
       closePanel('outside');
     }, true);
 
+    // Safari compositionend 先于确认 keydown：50ms 窗口内忽略 Enter/Esc/方向键一次
+    let compositionEndAt = 0;
+    onPage(doc, 'compositionend', () => { compositionEndAt = monoNow(); }, true);
     // 键盘：Esc 关闭（弹窗优先，IME 组词中不关）；弹窗 Tab 焦点陷阱；
     // 可选快捷键开关面板；面板打开且焦点在面板内时 ↑↓ 选条目、Enter 注入
     onPage(doc, 'keydown', (e) => {
       if (!isActiveInstance()) return;
       if (e.isComposing || e.keyCode === 229) return;
+      if (compositionEndAt && monoNow() - compositionEndAt <= 50
+        && ['Enter', 'Escape', 'ArrowDown', 'ArrowUp'].includes(e.key)) {
+        compositionEndAt = 0;
+        return;
+      }
       if (e.key === 'Tab' && modalOpen()) {
         const box = state.openModalEl && state.openModalEl.querySelector('.rpt-modal');
         const nodes = focusableNodes(box);
@@ -6983,9 +8082,15 @@
         e.preventDefault();
         e.stopPropagation();
         focusNode(next);
+        try {
+          if (next && typeof next.scrollIntoView === 'function') {
+            next.scrollIntoView({ block: 'nearest' });
+          }
+        } catch (err) { /* ignore */ }
         return;
       }
       if (e.key === 'Escape') {
+        if (e.repeat) return;
         if (modalOpen()) {
           e.preventDefault();
           e.stopPropagation();
@@ -7009,7 +8114,8 @@
       const panel = doc.getElementById(PANEL_ID);
       if (!panel || !e.target || typeof e.target.closest !== 'function') return;
       if (!panel.contains(e.target)) return;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp')
+        && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (state.flushSearch) state.flushSearch();
         if (!state.visibleIds.length) return;
         e.preventDefault();
@@ -7019,7 +8125,7 @@
           ? Math.min(state.visibleIds.length - 1, idx + 1)
           : Math.max(0, idx - 1);
         setSelectedItem(state.visibleIds[next < 0 ? 0 : next], true);
-      } else if (e.key === 'Enter') {
+      } else if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (e.repeat) return;
         const tag = e.target.tagName;
         if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') return;
@@ -7033,55 +8139,40 @@
       }
     });
 
-    // 窗口尺寸变化：夹回视口；位置真的被夹动（或已有保存位置）时防抖持久化
-    let resizeTimer = null;
+    // 窗口尺寸变化：只夹 DOM 不落盘（resize 夹取不毁用户保存的布局，也不与拖动竞态）
+    const clampBallToViewport = () => {
+      const ball = doc.getElementById(BALL_ID);
+      if (!ball) return;
+      ball.style.left = clamp(parseFloat(ball.style.left) || 8, 8,
+        Math.max(8, viewportW() - (ball.offsetWidth || 46) - 8)) + 'px';
+      ball.style.top = clamp(parseFloat(ball.style.top) || 8, 8,
+        Math.max(8, viewportH() - (ball.offsetHeight || 46) - 8)) + 'px';
+    };
+    const applyVisualViewport = () => {
+      try {
+        const vv = host.visualViewport;
+        if (vv && Number.isFinite(vv.height) && vv.height > 0 && doc.documentElement) {
+          doc.documentElement.style.setProperty('--rpt-vvh', `${Math.round(vv.height)}px`);
+        }
+      } catch (e) { /* 特性检测降级：CSS dvh 兜底 */ }
+    };
+    applyVisualViewport();
+    try {
+      if (host.visualViewport && typeof host.visualViewport.addEventListener === 'function') {
+        onPage(host.visualViewport, 'resize', () => {
+          if (!isActiveInstance()) return;
+          applyVisualViewport();
+          clampPanelToViewport();
+          clampBallToViewport();
+        });
+      }
+    } catch (e) { /* ignore */ }
     onPage(host, 'resize', () => {
       if (!isActiveInstance()) return;
-      let panelPos = null;
-      let ballPos = null;
+      applyVisualViewport();
       const panel = doc.getElementById(PANEL_ID);
-      if (panel && !panel.classList.contains('rpt-hidden')) {
-        const before = `${panel.style.left}|${panel.style.top}`;
-        clampPanelToViewport();
-        if (settings.panelPosition || before !== `${panel.style.left}|${panel.style.top}`) {
-          panelPos = {
-            x: parseFloat(panel.style.left) || 8,
-            y: parseFloat(panel.style.top) || 8,
-          };
-        }
-      }
-      const ball = doc.getElementById(BALL_ID);
-      if (ball) {
-        const before = `${ball.style.left}|${ball.style.top}`;
-        ball.style.left = clamp(parseFloat(ball.style.left) || 8, 8,
-          Math.max(8, viewportW() - (ball.offsetWidth || 46) - 8)) + 'px';
-        ball.style.top = clamp(parseFloat(ball.style.top) || 8, 8,
-          Math.max(8, viewportH() - (ball.offsetHeight || 46) - 8)) + 'px';
-        if (settings.ballPosition || before !== `${ball.style.left}|${ball.style.top}`) {
-          ballPos = {
-            x: parseFloat(ball.style.left) || 8,
-            y: parseFloat(ball.style.top) || 8,
-          };
-        }
-      }
-      if (!panelPos && !ballPos) return;
-      clearLater(resizeTimer);
-      resizeTimer = later(() => {
-        const oldPanel = settings.panelPosition;
-        const oldBall = settings.ballPosition;
-        void persistSettingsChange(
-          (st) => {
-            if (panelPos) st.panelPosition = panelPos;
-            if (ballPos) st.ballPosition = ballPos;
-          },
-          (st) => {
-            if (panelPos && st.panelPosition === panelPos) st.panelPosition = oldPanel;
-            if (ballPos && st.ballPosition === ballPos) st.ballPosition = oldBall;
-          },
-        ).then((ok) => {
-          if (!ok) logWarn('窗口尺寸变化后的位置保存失败，已回滚');
-        });
-      }, 300);
+      if (panel && !panel.classList.contains('rpt-hidden')) clampPanelToViewport();
+      clampBallToViewport();
     });
 
     // 切换聊天/角色卡时重载数据
@@ -7109,6 +8200,7 @@
           if (panelOpen()) renderAll();
         };
         const ret = eventOn(events.CHAT_CHANGED, handler);
+        if (isFailureResult(ret)) throw new Error('eventOn 返回失败');
         chatChangedRegistration = { event: events.CHAT_CHANGED, handler, ret };
         if (ret && typeof ret.then === 'function') {
           Promise.resolve(ret).catch((e) => {
@@ -7168,15 +8260,17 @@
       problems.push(`酒馆助手需要 ${MIN_HELPER} 以上，当前 ${helper}`);
     }
 
-    if (!tavern) logWarn('取不到 SillyTavern 版本，版本门禁跳过');
-    if (!helper) logWarn('取不到酒馆助手版本，版本门禁跳过');
     if (problems.length) {
       const msg = `企鹅提词板无法启动：${problems.join('；')}`;
       logError(msg);
       toast(msg, 'error');
       return false;
     }
-    log(`环境检查通过：SillyTavern ${tavern || '未知'} / 酒馆助手 ${helper || '未知'}`);
+    if (!tavern || !helper) {
+      logWarn(`环境检查跳过（版本未知）：SillyTavern ${tavern || '未知'} / 酒馆助手 ${helper || '未知'}`);
+      return true;
+    }
+    log(`环境检查通过：SillyTavern ${tavern} / 酒馆助手 ${helper}`);
     return true;
   }
 
@@ -7184,10 +8278,14 @@
   function disposeInstance() {
     if (disposed) return;
     disposed = true;
+    clipboardFallbackSeq++;
+    clipboardSeq++;
+    backupGeneration++;
     cancelAiExtract('实例卸载');
     clearAllTimers();
     clearTimeout(backupTimer);
     backupTimer = null;
+    countBackupTimer = null;
     backupPending = false;
     backupPendingManual = false;
     try { clearUndoBar(); } catch (e) { /* ignore */ }
@@ -7202,7 +8300,7 @@
     try {
       const removeListener = GScript('eventRemoveListener');
       if (removeListener && scriptButtonEvent) {
-        guardThenable(removeListener(scriptButtonEvent, togglePanel), 'eventRemoveListener');
+        guardThenable(removeListener(scriptButtonEvent, scriptButtonHandler), 'eventRemoveListener');
       }
       if (removeListener && chatChangedRegistration) {
         guardThenable(removeListener(chatChangedRegistration.event, chatChangedRegistration.handler),
@@ -7268,8 +8366,13 @@
 
   /* ==================== 启动 ==================== */
 
+  let initStarted = false;
   function init() {
-    // 卸载清理最先注册，挂 iframe 自身 window；后续初始化失败也能清理
+    if (initStarted) return;   // 幂等：重复 init 不重复注册
+    // 版本检查先行：失败时不碰 pagehide/旧实例，旧实例保持活跃
+    if (!checkVersions()) return;
+    initStarted = true;
+    // 卸载清理注册，挂 iframe 自身 window；后续初始化失败也能清理
     try {
       // 同 iframe 重跑不累积 pagehide：先摘掉上一轮的
       const prevPagehide = window.__RPT_PAGEHIDE_HANDLER__;
@@ -7284,7 +8387,6 @@
         $(window).on('pagehide', uninstall);
       }
     } catch (e) { /* ignore */ }
-    if (!checkVersions()) return;
 
     cleanupStaleInstance();
     injectStyles();
