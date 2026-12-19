@@ -26,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.6';
+  const SCRIPT_VERSION = '1.4.7';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -785,15 +785,26 @@
 
   /**
    * uploadTavernFile 的实机返回值不是裸文件名，而是带目录的路径
-   * （如 /user/files/penguin-cue-card-backup.json，2026-12-19 实机确认）；
-   * get/delete 按裸文件名调用。只接受已知的 user(s)/files 前缀并剥成
-   * 裸文件名，其余带路径的一律返回 ''（按非法处理，不放宽路径注入面）。
+   * （如 /user/files/penguin-cue-card-backup.json，2026-12-19 实机确认）。
+   * 只接受已知的 user(s)/files 前缀并剥成裸文件名，其余带路径的一律
+   * 返回 ''（按非法处理，不放宽路径注入面）。落盘的 backupFileName
+   * 始终是裸文件名，调用 get/delete 时再按各自实机口径拼路径（见下）。
    */
   function normalizeBackupFileName(name) {
     if (typeof name !== 'string') return '';
     const m = name.match(/^(?:[\\/]?users?[\\/]files[\\/])?([^\\/]+)$/i);
     if (!m) return '';
     return validBackupFileName(m[1]) ? m[1] : '';
+  }
+
+  /**
+   * getTavernFile 实机口径（2026-12-19 本地酒馆 1.18.0/酒馆助手 4.13.0
+   * 实测）：它就是 fetch(path)，裸文件名取不到（404），必须传
+   * /user/files/<文件名>。此前按文档传裸文件名，从备份恢复一直 404。
+   */
+  function backupFilePath(name) {
+    const bare = normalizeBackupFileName(name);
+    return bare ? `/user/files/${bare}` : '';
   }
 
   /**
@@ -6571,10 +6582,31 @@
   }
 
   /** 读一份备份文件并解析；失败抛错（调用方决定跳过/中止） */
+  /**
+   * 删除酒馆 files 里的备份文件。deleteTavernFile 实机口径（2026-12-19
+   * 本地酒馆实测）：酒馆助手 4.13.0 把路径拼成 /users/files/<文件名>，
+   * 而酒馆存档目录是 user/files（单数），裸文件名被服务端以
+   * Invalid path 拒绝。先按文档传裸文件名（上游修好后走这条），
+   * 被拒再传 ../../user/files/<文件名>——拼到 /users/files/ 或
+   * /user/files/ 后面归一化都落回 user/files/，两种上游实现都通。
+   * 调用方已校验 isOwnBackupFileName，这里只接受裸文件名。
+   */
+  async function deleteBackupFile(bareName) {
+    const fnDelete = G('deleteTavernFile');
+    if (!fnDelete) throw new Error('deleteTavernFile 接口缺失');
+    try {
+      return await callWithTimeout(fnDelete, [bareName], 30000, 'deleteTavernFile');
+    } catch (e) {
+      return callWithTimeout(fnDelete, [`../../user/files/${bareName}`], 30000, 'deleteTavernFile');
+    }
+  }
+
   async function readBackupFile(filename) {
     const fnGet = G('getTavernFile');
     if (!fnGet) throw new Error('getTavernFile 接口不可用');
-    const response = await callWithTimeout(fnGet, [filename], 30000, 'getTavernFile');
+    const path = backupFilePath(filename);
+    if (!path) throw new Error('备份文件名不合法');
+    const response = await callWithTimeout(fnGet, [path], 30000, 'getTavernFile');
     if (response && response.ok === false) {
       const err = new Error(`读取备份文件失败（HTTP ${response.status || '?'}）`);
       err.status = response.status;
@@ -6772,10 +6804,8 @@
         lastBackupWarning = '';
         if (previous && previous !== actualName && isOwnBackupFileName(previous)) {
           try {
-            const fnDelete = G('deleteTavernFile');
-            if (!fnDelete) throw new Error('deleteTavernFile 接口缺失');
             if (!isOwnBackupFileName(previous)) throw new Error('旧备份文件名不属于本脚本，拒绝删除');
-            const delResult = await callWithTimeout(fnDelete, [previous], 30000, 'deleteTavernFile');
+            const delResult = await deleteBackupFile(previous);
             if (isFailureResult(delResult)) throw new Error('deleteTavernFile 返回失败');
           } catch (e) {
             // 删旧失败不能只记日志还报完成：状态栏与设置页留痕
@@ -7023,12 +7053,10 @@
     // 清理本会话旧的时间戳 prerestore 重试文件，只留最近一份
     if (prerestoreRetryFiles.length > 1) {
       const staleFiles = prerestoreRetryFiles.splice(0, prerestoreRetryFiles.length - 1);
-      const fnDelete = G('deleteTavernFile');
       for (const name of staleFiles) {
         try {
-          if (!fnDelete) throw new Error('deleteTavernFile 接口缺失');
           if (!isOwnBackupFileName(name)) throw new Error('文件名不属于本脚本，拒绝删除');
-          const delResult = await callWithTimeout(fnDelete, [name], 30000, 'deleteTavernFile');
+          const delResult = await deleteBackupFile(name);
           if (isFailureResult(delResult)) throw new Error('deleteTavernFile 返回失败');
           log(`已清理旧 prerestore 重试文件：${name}`);
         } catch (e) {

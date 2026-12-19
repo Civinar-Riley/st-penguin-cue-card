@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, normalizeBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatLogArg, isEmptyStore, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, normalizeBackupFileName, backupFilePath, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatLogArg, isEmptyStore, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -619,6 +619,13 @@ check('默认内容: 转义后注入字面量',
     F.isEmptyStore({ entries: [{ id: 'a' }], importedWorldbookEntries: {} }), false);
   check('v1.4.6空池: 有导入记录不算空',
     F.isEmptyStore({ entries: [], importedWorldbookEntries: { 江湖书: ['徐渭'] } }), false);
+  check('v1.4.7备份路径: 裸文件名拼 /user/files/',
+    F.backupFilePath('penguin-cue-card-backup.json'), '/user/files/penguin-cue-card-backup.json');
+  check('v1.4.7备份路径: 带路径输入先归一化',
+    F.backupFilePath('/user/files/penguin-cue-card-backup.json'), '/user/files/penguin-cue-card-backup.json');
+  check('v1.4.7备份路径: 非法名返回空',
+    [F.backupFilePath('../evil.json'), F.backupFilePath('a/b.json'), F.backupFilePath(null)],
+    ['', '', '']);
   check('v1.4.6空池: 导入记录全空数组算空',
     F.isEmptyStore({ entries: [], importedWorldbookEntries: { 江湖书: [] } }), true);
 }
