@@ -411,8 +411,10 @@ declare function getTavernVersion(): string;
 按本项目实际用法记录（接口不存在时整体降级，不影响其他功能）：
 
 ```ts
-// 上传到酒馆存档 users/files/；content 须为 base64（中文先按 UTF-8 编码），
-// 返回服务器实际保存的文件名（字符串），调用方须校验后再记录
+// 上传到酒馆存档 users/files/；content 须为 base64（中文先按 UTF-8 编码）。
+// 注意：官方文档称返回「实际存储的文件名」，但 2026-12-19 实机返回的是带目录的
+// 路径（如 /user/files/penguin-cue-card-backup.json）；调用方须先剥掉已知的
+// user(s)/files 前缀成裸文件名再校验/记录，get/delete 按裸文件名调用。
 declare function uploadTavernFile(file_name: string, content_base64: string): Promise<string>;
 // 读取文件；返回类 Response 对象（可能带 ok/status 与 json()/text()）
 declare function getTavernFile(file_name: string): Promise<any>;
