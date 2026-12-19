@@ -159,6 +159,21 @@ try {
   check('loader: info 说明缓存与固定版',
     loaderJson.info.includes('缓存') && loaderJson.info.includes('固定版'), true);
   check('loader: info 不声称最新发布版', loaderJson.info.includes('最新发布'), false);
+  // v1.4.4：15 秒超时提示（只提示不取消，迟到成功仍生效）
+  check('v144loader: 含 15000ms 超时', loaderJson.content.includes('15000'), true);
+  check('v144loader: setTimeout/clearTimeout 成对',
+    loaderJson.content.includes('setTimeout') && loaderJson.content.includes('clearTimeout'), true);
+  check('v144loader: 加载较慢提示', loaderJson.content.includes('加载较慢'), true);
+  check('v144loader: 成功也清超时（迟到成功仍生效）',
+    loaderJson.content.includes('.then(') && loaderJson.content.includes('settled = true'), true);
+  check('v144loader: info 明示远程代码权限', loaderJson.info.includes('远程代码'), true);
+  check('v144loader: info 明示 IP/UA 暴露',
+    loaderJson.info.includes('IP') && loaderJson.info.includes('UA'), true);
+  check('v144info: desc 不注入口径', scriptJson.info.includes('随本卡分享/导出/备份带走'), true);
+  check('v144info: 世界书实际口径', scriptJson.info.includes('删掉该条目后会重新出现'), true);
+  check('v144info: 撤销文案', scriptJson.info.includes('6 秒内且未做其他改动'), true);
+  check('v144info: 自动备份默认开', scriptJson.info.includes('自动备份默认开'), true);
+  check('v144info: AI 降级费用告知', scriptJson.info.includes('第二份费用'), true);
 
   // 重复构建幂等：id 不变、产物不变
   const jsonBefore = fs.readFileSync(path.join(dir, 'dist', jsonName), 'utf8');
