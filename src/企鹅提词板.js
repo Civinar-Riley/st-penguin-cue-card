@@ -26,7 +26,7 @@
 
   /* ==================== 常量 ==================== */
 
-  const SCRIPT_VERSION = '1.4.5';
+  const SCRIPT_VERSION = '1.4.6';
   const BUTTON_NAME = '企鹅提词板';
   const STORE_KEY = '企鹅提词板';
   // 以前用过的键名，按从新到旧排：读到旧键下的数据就沿用，保存成功后再清掉那个旧键
@@ -2087,6 +2087,40 @@
     return bytes;
   }
 
+  /**
+   * 日志参数格式化。宿主（iframe 另一 realm）抛出的 Error 过不了
+   * instanceof 检查，JSON.stringify 又只剩 {}，真实 message 会丢；
+   * 这里按 name/message 鸭子类型取，status/code 一并带上。
+   */
+  function formatLogArg(a) {
+    if (typeof a === 'string') return a;
+    if (a === null || a === undefined) return String(a);
+    if (typeof a === 'object') {
+      const message = typeof a.message === 'string' ? a.message : '';
+      if (message) {
+        const name = typeof a.name === 'string' && a.name ? a.name : 'Error';
+        const extra = [];
+        if (a.status != null) extra.push(`status=${a.status}`);
+        if (a.code != null) extra.push(`code=${a.code}`);
+        return `${name}: ${message}${extra.length ? `（${extra.join('，')}）` : ''}`;
+      }
+    }
+    try {
+      const s = JSON.stringify(a);
+      return s === undefined ? String(a) : s;
+    } catch (e) {
+      return String(a);
+    }
+  }
+
+  /** 池是否已空（无条目且无世界书导入记录）：清空时可跳过无谓写盘 */
+  function isEmptyStore(store) {
+    if (!store || !Array.isArray(store.entries) || store.entries.length) return false;
+    const imp = store.importedWorldbookEntries;
+    if (!imp || typeof imp !== 'object') return true;
+    return Object.values(imp).every((v) => !Array.isArray(v) || v.length === 0);
+  }
+
   /** 日志单条截断，截断时带省略标记 */
   function truncateForLog(msg, max) {
     const limit = Number.isFinite(max) && max > 10 ? Math.floor(max) : 500;
@@ -2248,16 +2282,7 @@
 
   /** 把 console 风格的参数拼成一行可读文本 */
   function fmtLogArgs(args) {
-    return args.map((a) => {
-      if (typeof a === 'string') return a;
-      if (a instanceof Error) return `${a.name}: ${a.message}`;
-      if (a === null || a === undefined) return String(a);
-      try {
-        return JSON.stringify(a);
-      } catch (e) {
-        return String(a);
-      }
-    }).join(' ');
+    return args.map(formatLogArg).join(' ');
   }
 
   const log = (...args) => { console.info(TAG, ...args); pushLog('info', fmtLogArgs(args)); };
@@ -2717,8 +2742,8 @@
         if (!quiet) toast(`保存超时：「${poolName(pool)}」池写入状态未知，已暂停后续保存，请刷新页面确认`, 'error');
         return false;
       }
-      logError('保存失败', e);
-      if (!quiet) toast(`保存失败：${e && e.message ? e.message : e}`, 'error');
+      logError(`保存失败（${poolName(pool)}池）`, e);
+      if (!quiet) toast(`保存失败（${poolName(pool)}池）：${e && e.message ? e.message : e}`, 'error');
       return false;
     }
   }
@@ -7295,6 +7320,16 @@
     if (pool === 'card' && !cardStore) {
       toast('没有打开角色卡，无法清空本卡池', 'warning');
       return false;
+    }
+    // 本来就是空池（无条目、无导入记录）不写盘：实机上对空本卡池写
+    // character 变量会以空对象拒绝，害得「清空双池」在已清空后还报失败
+    const target = captured || (pool === 'card' ? cardStore : globalStore);
+    if (isEmptyStore(target)) {
+      log(`「${poolName(pool)}」池本来就是空的，跳过清空写入`);
+      renderAll();
+      setStatus(`已清空「${poolName(pool)}」池`);
+      toast(`「${poolName(pool)}」池已清空`, 'success');
+      return true;
     }
     const res = await mutateStore(pool, (live) => {
       live.entries = [];

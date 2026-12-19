@@ -28,7 +28,7 @@ const slice = source.slice(startIdx + START.length, endIdx);
 // 切片里用到的外部常量
 const sandbox = { CURSOR_MARK: '|', console, crypto: require('crypto').webcrypto, Date, Math, String, Number, Array, Object, JSON, Set, Map, RegExp };
 vm.createContext(sandbox);
-vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, normalizeBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
+vm.runInContext(`${slice}\n;globalThis.__fns = { compareVersion, parseContent, buildInjectedValue, defaultContent, newId, normalizeEntry, filterEntries, sortEntries, entryGroups, filterByGroup, expandPlaceholders, sliceSafe, parseAiNpcNames, matchHotkey, utf8ToBase64, buildBackupPayload, parseBackupPayload, uniqueTitle, worldbookCandidates, normalizeNpcName, isLikelyPersonName, extractSpeakerNames, scanChatForNpcs, worldbookNpcCandidates, mergeNpcCandidates, npcDesc, clamp, LIBRARY, sanitizeSettings, parseImportPayload, dedupeEntryIds, sanitizeImportedWorldbookEntries, addImportedWorldbookEntry, validBackupFileName, isOwnBackupFileName, normalizeBackupFileName, npcCompareKey, cleanNarrativeSpeaker, compareKey, searchKey, createTitleAllocator, LIMITS, withinWindow, entryOversized, countOversizedEntries, countGroupTruncatedEntries, utf8ByteLength, truncateForLog, formatLogArg, isEmptyStore, formatBackedUpAt, buildAiExcerpt, snapGraphemeBoundary, snapGraphemeBoundaryBack, stripInvisible, parsePasteNames };`, sandbox);
 const F = sandbox.__fns;
 
 let pass = 0;
@@ -601,6 +601,26 @@ check('默认内容: 转义后注入字面量',
   check('v1.4.5设置: 带路径的 backupFileName 归一化落盘',
     F.sanitizeSettings({ backupFileName: '/user/files/penguin-cue-card-backup.json' }).backupFileName,
     'penguin-cue-card-backup.json');
+  // v1.4.6 实机：跨 realm Error 过不了 instanceof，JSON.stringify 只剩 {}
+  const crossRealmError = {};
+  Object.defineProperty(crossRealmError, 'name', { value: 'Error' });
+  Object.defineProperty(crossRealmError, 'message', { value: 'character save failed' });
+  check('v1.4.6日志: 跨 realm Error 取到 message',
+    F.formatLogArg(crossRealmError), 'Error: character save failed');
+  check('v1.4.6日志: 带 status/code 一并显示',
+    F.formatLogArg({ name: 'HttpError', message: 'bad', status: 400, code: 'E1' }),
+    'HttpError: bad（status=400，code=E1）');
+  check('v1.4.6日志: 普通对象仍 JSON',
+    [F.formatLogArg({}), F.formatLogArg('文本'), F.formatLogArg(null), F.formatLogArg(undefined)],
+    ['{}', '文本', 'null', 'undefined']);
+  check('v1.4.6空池: 无条目无记录算空',
+    F.isEmptyStore({ entries: [], importedWorldbookEntries: {} }), true);
+  check('v1.4.6空池: 有条目不算空',
+    F.isEmptyStore({ entries: [{ id: 'a' }], importedWorldbookEntries: {} }), false);
+  check('v1.4.6空池: 有导入记录不算空',
+    F.isEmptyStore({ entries: [], importedWorldbookEntries: { 江湖书: ['徐渭'] } }), false);
+  check('v1.4.6空池: 导入记录全空数组算空',
+    F.isEmptyStore({ entries: [], importedWorldbookEntries: { 江湖书: [] } }), true);
 }
 {
   const entries = [{ id: 'a', title: '甲' }, { id: 'a', title: '乙' }, { id: 'b', title: '丙' }];

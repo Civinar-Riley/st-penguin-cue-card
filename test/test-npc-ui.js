@@ -2070,6 +2070,47 @@ async function v145Scenario() {
 }
 
 
+async function v146Scenario() {
+  // 清空双池时本卡池本来为空：不写 character 变量（实机空写会被空对象拒绝），
+  // 通用池清空后整体报成功，不再「报错但是确实清空了」
+  resetData();
+  tables.global = { '企鹅提词板': { version: 1, importedWorldbookEntries: {}, settings: { autoBackup: false },
+    entries: [
+      { id: 'g1', title: '甲', desc: '', content: '甲：“|”' },
+      { id: 'g2', title: '乙', desc: '', content: '乙：“|”' },
+    ] } };
+  tables.character = { '企鹅提词板': { version: 1, entries: [], importedWorldbookEntries: {} } };
+  saves.length = 0;
+  const origInsert = TavernHelper.insertOrAssignVariables;
+  let characterWrites = 0;
+  TavernHelper.insertOrAssignVariables = async (vars, opt) => {
+    if (opt && opt.type === 'character') { characterWrites++; throw {}; }
+    return origInsert(vars, opt);
+  };
+  try {
+    const { doc, panel } = await bootPanel();
+    fire(panel.querySelector('[data-act="settings"]'), 'click');
+    await flush();
+    fire(btnByText(modalOf(doc), '清空数据…'), 'click');
+    await flush();
+    fire(btnByText(modalOf(doc), '清空通用池 + 本卡池'), 'click');
+    await tick();
+    fire(btnByText(modalOf(doc), '继续'), 'click');
+    await flush();
+    fire(btnByText(modalOf(doc), '继续'), 'click');
+    await flush();
+    fire(btnByText(modalOf(doc), '确认清空'), 'click');
+    await flush();
+    check('v146清空: 通用池已清空落盘', tables.global['企鹅提词板'].entries, []);
+    check('v146清空: 空本卡池未写 character 变量', characterWrites, 0);
+    check('v146清空: 完成后回到设置弹窗',
+      !!modalOf(doc) && modalOf(doc).textContent.includes('清空数据'), true);
+  } finally {
+    TavernHelper.insertOrAssignVariables = origInsert;
+  }
+}
+
+
 function report() {
 console.log(`\n通过 ${pass} 项，失败 ${fail} 项`);
 if (fail) {
@@ -2104,6 +2145,7 @@ main()
 .then(v143PerfScenario)
 .then(v144Scenario)
 .then(v145Scenario)
+.then(v146Scenario)
 .then(report)
 .catch((e) => {
 console.error('测试驱动出错：', e && e.stack? e.stack: e);
